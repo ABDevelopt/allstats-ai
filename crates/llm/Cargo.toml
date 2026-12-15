@@ -9,6 +9,9 @@ allstats-tensor.workspace = true
 allstats-autograd.workspace = true
 allstats-nn.workspace = true
 allstats-tokenizer.workspace = true
+allstats-transformer.workspace = true
+allstats-datasets.workspace = true
+allstats-embedding.workspace = true
 
 [dev-dependencies]
 allstats-optim.workspace = true
