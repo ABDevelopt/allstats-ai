@@ -1,8 +1,9 @@
 use crate::sft::{ChatMessage, ChatRole};
 use crate::tools::{ToolCall, ToolRegistry};
+use allstats_datasets::OntologyRecord;
 use allstats_embedding::{Bm25Index, MetadataFilter};
 use allstats_tensor::JsonValue;
-use allstats_tokenizer::BpeTokenizer;
+use allstats_tokenizer::{BpeTokenizer, WordTokenizer};
 use allstats_transformer::TransformerEncoder;
 use std::collections::HashSet;
 use std::time::Instant;
@@ -184,6 +185,20 @@ impl<'a> StatisticalRagEngine<'a> {
             };
         }
 
+        let low = trimmed.to_lowercase();
+
+        // 0. Everyday greeting / identity / gratitude / capability inquiry
+        if let Some(reply) = match_greeting_or_identity(&low) {
+            return RagResponse {
+                answer: reply.to_string(),
+                intent: "greeting_identity".to_string(),
+                tool_used: None,
+                citations: Vec::new(),
+                abstained: false,
+                latency_ms: t0.elapsed().as_secs_f64() * 1000.0,
+            };
+        }
+
         // 1. Abstention guard for future-year actual data (Roadmap p. 13)
         if let Some(future_year) = detect_future_actual_year(trimmed, self.current_year) {
             return RagResponse {
@@ -199,7 +214,6 @@ impl<'a> StatisticalRagEngine<'a> {
             };
         }
 
-        let low = trimmed.to_lowercase();
         let nums = extract_numbers(trimmed);
 
         // 2. Deterministic statistical calculation intents
@@ -307,7 +321,10 @@ impl<'a> StatisticalRagEngine<'a> {
         let active_filter = filter.or(inferred_filter.as_ref());
         let hits = self.tools.search_hits(trimmed, active_filter, 3);
 
-        if hits.is_empty() || hits[0].score < 0.05 {
+        if hits.is_empty()
+            || hits[0].score < 0.05
+            || !has_sufficient_evidence(trimmed, self.tools.bm25.get(hits[0].doc_idx))
+        {
             return RagResponse {
                 answer: format!(
                     "Bukti yang relevan dalam korpus ontologi resmi belum ditemukan atau tidak memadai untuk menjawab '{trimmed}'."
@@ -379,6 +396,88 @@ impl<'a> StatisticalRagEngine<'a> {
     }
 }
 
+fn match_greeting_or_identity(low_query: &str) -> Option<&'static str> {
+    let clean: String = low_query
+        .chars()
+        .map(|c| {
+            if c.is_alphanumeric() || c.is_whitespace() {
+                c
+            } else {
+                ' '
+            }
+        })
+        .collect();
+    let words: Vec<&str> = clean.split_whitespace().collect();
+    if words.is_empty() {
+        return None;
+    }
+
+    let normalized = words.join(" ");
+    let has_stat_keyword = words.iter().any(|&w| {
+        matches!(
+            w,
+            "tpt"
+                | "tpak"
+                | "ihk"
+                | "pdrb"
+                | "ipm"
+                | "kbli"
+                | "kbji"
+                | "sdsn"
+                | "sirusa"
+                | "definisi"
+                | "klasifikasi"
+                | "hitung"
+                | "pertumbuhan"
+                | "persentase"
+                | "laporan"
+                | "inflasi"
+                | "kemiskinan"
+        )
+    });
+    if has_stat_keyword {
+        return None;
+    }
+
+    if normalized.contains("siapa nama kamu")
+        || normalized.contains("nama kamu siapa")
+        || normalized.contains("siapa kamu")
+        || normalized.contains("kamu siapa")
+        || normalized.contains("perkenalkan")
+        || normalized.contains("bisa bantu apa")
+        || normalized.contains("apa yang bisa kamu")
+    {
+        return Some(
+            "Halo! Saya **Allstats AI**, asisten statistik Indonesia berbasis Pure Rust. Saya dapat membantu Anda mencari 12.922 konsep & klasifikasi resmi BPS (SDSN, SIRuSa, MSIND, KBLI 2025, KBJI 2026), menghitung pertumbuhan/persentase/uji statistik secara deterministik, serta menyusun ringkasan analisis bersitasi.",
+        );
+    }
+
+    if normalized == "terima kasih"
+        || normalized == "makasih"
+        || normalized.starts_with("terima kasih ")
+        || normalized.starts_with("makasih ")
+    {
+        return Some(
+            "Sama-sama! Silakan tanyakan indikator statistik, kode KBLI/KBJI, atau perhitungan angka kapan saja.",
+        );
+    }
+
+    let first = words[0];
+    let is_salutation = matches!(first, "halo" | "hai" | "hello" | "hi" | "hei")
+        || (first == "selamat"
+            && words
+                .get(1)
+                .is_some_and(|&w| matches!(w, "pagi" | "siang" | "sore" | "malam")));
+
+    if is_salutation && words.len() <= 6 {
+        return Some(
+            "Halo! Saya Allstats AI. Ada indikator statistik BPS, kode KBLI/KBJI, atau perhitungan angka yang ingin Anda tanyakan hari ini?",
+        );
+    }
+
+    None
+}
+
 fn extract_report_topic(query: &str) -> String {
     let low = query.to_lowercase();
     for prefix in [
@@ -422,6 +521,82 @@ fn infer_scheme_filter(
         });
     }
     None
+}
+
+fn has_sufficient_evidence(query: &str, top_doc: &OntologyRecord) -> bool {
+    const STOPWORDS: &[&str] = &[
+        "apa",
+        "arti",
+        "definisi",
+        "jelaskan",
+        "tentang",
+        "adalah",
+        "yang",
+        "dan",
+        "di",
+        "ke",
+        "dari",
+        "untuk",
+        "pada",
+        "dengan",
+        "tidak",
+        "ada",
+        "bukan",
+        "berapa",
+        "bagaimana",
+        "mengapa",
+        "tolong",
+        "buat",
+        "buatkan",
+        "sebutkan",
+        "dalam",
+        "atau",
+        "ini",
+        "itu",
+        "oleh",
+        "sebagai",
+        "indikator",
+        "konsep",
+        "metodologi",
+        "statistik",
+        "data",
+        "bps",
+    ];
+    let raw_tokens: Vec<String> = WordTokenizer::tokenize(query)
+        .into_iter()
+        .filter(|t| t.len() >= 2)
+        .collect();
+    if raw_tokens.is_empty() {
+        return false;
+    }
+    let content_tokens: Vec<&str> = raw_tokens
+        .iter()
+        .map(String::as_str)
+        .filter(|t| !STOPWORDS.contains(t))
+        .collect();
+    let eval_tokens: Vec<&str> = if content_tokens.is_empty() {
+        raw_tokens.iter().map(String::as_str).collect()
+    } else {
+        content_tokens
+    };
+
+    let mut doc_tokens: HashSet<String> =
+        WordTokenizer::tokenize(&top_doc.text).into_iter().collect();
+    if let Some(ref ind) = top_doc.indicator {
+        doc_tokens.extend(WordTokenizer::tokenize(ind));
+    }
+    if let Some(ref code) = top_doc.code {
+        doc_tokens.extend(WordTokenizer::tokenize(code));
+    }
+    if !top_doc.scheme.is_empty() {
+        doc_tokens.extend(WordTokenizer::tokenize(&top_doc.scheme));
+    }
+
+    let matched = eval_tokens
+        .iter()
+        .filter(|&&t| doc_tokens.contains(t))
+        .count();
+    matched > 0 && (matched as f32 / eval_tokens.len() as f32) >= 0.34
 }
 
 /// Stateful multi-turn chat session wrapping `StatisticalRagEngine`.

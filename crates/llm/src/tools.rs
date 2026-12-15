@@ -81,13 +81,13 @@ impl<'a> ToolRegistry<'a> {
         filter: Option<&MetadataFilter>,
         top_k: usize,
     ) -> Vec<RerankedHit> {
-        let sparse = self.bm25.search(query, filter, 32);
+        let sparse = self.bm25.search(query, filter, 40);
         let candidates = if let Some((enc, tok)) = self.dense {
             let cand_ids: Vec<usize> = sparse.iter().map(|h| h.doc_idx).collect();
             let dense_hits =
                 DenseRetriever::score_candidates(enc, tok, query, &cand_ids, self.bm25.records())
                     .unwrap_or_default();
-            rrf_fuse(&[(&sparse, 1.0), (&dense_hits, 0.7)], 60.0, 20)
+            rrf_fuse(&[(&sparse, 1.0), (&dense_hits, 0.35)], 60.0, 25)
         } else {
             sparse
         };

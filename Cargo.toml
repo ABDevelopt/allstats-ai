@@ -10,6 +10,8 @@ members = [
     "crates/llm",
     "crates/datasets",
     "crates/transformer",
+    "crates/eval",
+    "crates/inference",
 ]
 
 [workspace.package]
@@ -27,6 +29,8 @@ allstats-embedding = { path = "crates/embedding" }
 allstats-llm = { path = "crates/llm" }
 allstats-datasets = { path = "crates/datasets" }
 allstats-transformer = { path = "crates/transformer" }
+allstats-eval = { path = "crates/eval" }
+allstats-inference = { path = "crates/inference" }
 
 [package]
 name = "allstats-ai"
@@ -44,3 +48,5 @@ allstats-embedding.workspace = true
 allstats-llm.workspace = true
 allstats-datasets.workspace = true
 allstats-transformer.workspace = true
+allstats-eval.workspace = true
+allstats-inference.workspace = true

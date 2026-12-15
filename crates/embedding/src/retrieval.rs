@@ -83,7 +83,16 @@ impl Bm25Index {
         let mut total_len = 0usize;
 
         for (doc_idx, rec) in records.iter().enumerate() {
-            let toks = WordTokenizer::tokenize(&rec.text);
+            let mut toks = WordTokenizer::tokenize(&rec.text);
+            if let Some(ref ind) = rec.indicator {
+                toks.extend(WordTokenizer::tokenize(ind));
+            }
+            if let Some(ref code) = rec.code {
+                toks.extend(WordTokenizer::tokenize(code));
+            }
+            if !rec.scheme.is_empty() {
+                toks.extend(WordTokenizer::tokenize(&rec.scheme));
+            }
             doc_lens.push(toks.len());
             total_len += toks.len();
 

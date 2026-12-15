@@ -1,0 +1,15 @@
+[package]
+name = "allstats-inference"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+allstats-tensor.workspace = true
+allstats-autograd.workspace = true
+allstats-nn.workspace = true
+allstats-tokenizer.workspace = true
+allstats-transformer.workspace = true
+allstats-datasets.workspace = true
+allstats-embedding.workspace = true
+allstats-llm.workspace = true
