@@ -386,7 +386,8 @@ class AllstatsBpeTokenizer:
                         merged.append(ids[idx])
                         idx += 1
                 ids = merged
-            self._piece_cache[piece] = ids
+            if len(self._piece_cache) < 200_000:
+                self._piece_cache[piece] = ids
             out.extend(ids)
         if add_eos:
             out.append(BPE_EOS_ID)
@@ -748,6 +749,31 @@ def load_or_build_token_stream(
     return np.memmap(bin_path, dtype=np_dtype, mode="r")
 
 
+def open_token_bin_memmap(
+    bin_path: Path, tokenizer: AllstatsBpeTokenizer, label: str = "train"
+) -> np.ndarray:
+    """Opens a pre-built uint16/uint32 binary token file via zero-copy memmap."""
+    if not bin_path.exists():
+        raise FileNotFoundError(f"Binary token file tidak ditemukan ({label}): {bin_path}")
+    np_dtype = np.uint16 if tokenizer.vocab_size <= 65535 else np.uint32
+    state_path = bin_path.with_suffix(".state.json")
+    if state_path.exists():
+        meta = json.loads(state_path.read_text(encoding="utf-8"))
+        if int(meta.get("vocab_size", -1)) != tokenizer.vocab_size:
+            raise ValueError(
+                f"Vocab mismatch di {state_path}: bin={meta.get('vocab_size')} vs tokenizer={tokenizer.vocab_size}"
+            )
+    t0 = time.perf_counter()
+    arr = np.memmap(bin_path, dtype=np_dtype, mode="r")
+    dt_ms = (time.perf_counter() - t0) * 1000.0
+    print(
+        f"  [Memmap {label}] {len(arr):,} tokens ({bin_path.stat().st_size / (1024 * 1024):.1f} MB) "
+        f"dimuat dalam {dt_ms:.1f} ms ({bin_path})",
+        flush=True,
+    )
+    return arr
+
+
 def _encode_chat_messages(
     messages: List[Dict[str, str]], tokenizer: AllstatsBpeTokenizer, seq_len: int
 ) -> Optional[Tuple[List[int], List[int]]]:
@@ -859,6 +885,8 @@ def main() -> None:
     parser.add_argument("--tokenizer", default="checkpoints/bpe_v0.1.json")
     parser.add_argument("--train-jsonl", default="data/processed/allstats_v0.1/train.jsonl")
     parser.add_argument("--val-jsonl", default="data/processed/allstats_v0.1/validation.jsonl")
+    parser.add_argument("--train-bin", default="", help="Optional pre-built uint16/uint32 .bin token file for memmap pretraining")
+    parser.add_argument("--val-bin", default="", help="Optional pre-built uint16/uint32 .bin validation token file")
     parser.add_argument("--sft-jsonl", default="", help="Optional JSONL with {\"messages\":...} for SFT")
     parser.add_argument("--train-bpe-out", default="", help="If set, trains BPE JSON from --train-jsonl")
     parser.add_argument("--bpe-vocab", type=int, default=16384)
@@ -974,13 +1002,18 @@ def main() -> None:
     sft_val_y: Optional[torch.Tensor] = None
 
     if args.mode == "pretrain":
-        train_stream = load_or_build_token_stream(
-            Path(args.train_jsonl), tokenizer, doc_limit, cache_dir, label="train"
-        )
+        if args.train_bin:
+            train_stream = open_token_bin_memmap(Path(args.train_bin), tokenizer, label="train")
+        else:
+            train_stream = load_or_build_token_stream(
+                Path(args.train_jsonl), tokenizer, doc_limit, cache_dir, label="train"
+            )
         if len(train_stream) < seq_len + 2:
             raise RuntimeError("Not enough training tokens for requested seq_len")
         val_path = Path(args.val_jsonl)
-        if args.eval_every > 0 and val_path.exists():
+        if args.eval_every > 0 and args.val_bin and Path(args.val_bin).exists():
+            val_stream = open_token_bin_memmap(Path(args.val_bin), tokenizer, label="val")
+        elif args.eval_every > 0 and val_path.exists():
             val_stream = load_or_build_token_stream(
                 val_path, tokenizer, doc_limit, cache_dir, label="val"
             )

@@ -1,0 +1,429 @@
+#!/usr/bin/env python3
+"""
+Allstats AI — Resume-Safe Streaming Token Builder (`uint16`/`uint32` `.bin`).
+
+Streams large-scale public Indonesian corpora (`wikimedia/wikipedia`,
+`HuggingFaceFW/fineweb-2` `ind_Latn`, `allenai/c4` `id`), interleaves official
+BPS records (`--bps-jsonl`), encodes with `AllstatsBpeTokenizer` (`bpe_v0.2.json`),
+and writes directly to binary `uint16`/`uint32` `.bin` files ready for
+zero-copy `np.memmap` pre-training in `scripts/train_gpu_llm.py --train-bin`.
+
+Default `--target-tokens 2_200_000_000` (Chinchilla 20:1 for `small` ~110M, ~4.4 GB `.bin`).
+"""
+
+from __future__ import annotations
+
+import argparse
+import array
+from concurrent.futures import ProcessPoolExecutor
+import json
+import os
+from pathlib import Path
+import random
+import sys
+import time
+from typing import Any, Dict, Iterable, Iterator, List, Optional, Tuple
+
+import numpy as np
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
+
+from train_gpu_llm import AllstatsBpeTokenizer, fmt_bar  # noqa: E402
+
+DEFAULT_HF_SOURCES: List[Tuple[str, Optional[str], str]] = [
+    ("wikimedia/wikipedia", "20231101.id", "train"),
+    ("HuggingFaceFW/fineweb-2", "ind_Latn", "train"),
+    ("allenai/c4", "id", "train"),
+]
+
+_WORKER_TOK: Optional[AllstatsBpeTokenizer] = None
+
+
+def _init_worker(bpe_path_str: str) -> None:
+    global _WORKER_TOK
+    _WORKER_TOK = AllstatsBpeTokenizer(Path(bpe_path_str))
+
+
+def _encode_batch_worker(texts: List[str]) -> List[List[int]]:
+    assert _WORKER_TOK is not None
+    return [_WORKER_TOK.encode(t, add_bos=True, add_eos=True) for t in texts]
+
+
+def is_clean_indonesian_text(text: str, min_chars: int = 120) -> bool:
+    if len(text) < min_chars:
+        return False
+    # Fast ASCII/Latin Indonesian letter check; rejects binary/markup garbage without storing raw text.
+    sample = text[:512]
+    printable = sum(1 for ch in sample if ch.isalpha() or ch.isspace() or ch in ".,;:!?()-/%'\"0123456789")
+    alpha = sum(1 for ch in sample if ch.isalpha())
+    return (printable / len(sample)) >= 0.85 and (alpha / len(sample)) >= 0.45
+
+
+def load_bps_token_chunks(
+    bps_jsonl: Optional[Path], tokenizer: AllstatsBpeTokenizer
+) -> List[List[int]]:
+    if bps_jsonl is None or not bps_jsonl.exists():
+        return []
+    chunks: List[List[int]] = []
+    with bps_jsonl.open("r", encoding="utf-8") as f:
+        for line in f:
+            line = line.strip()
+            if not line:
+                continue
+            rec = json.loads(line)
+            txt = str(rec.get("text") or "").strip()
+            if len(txt) < 30:
+                continue
+            ids = tokenizer.encode(txt, add_bos=True, add_eos=True)
+            if ids:
+                chunks.append(ids)
+    return chunks
+
+
+def _iter_offline_jsonl(path: Path, max_chars_per_doc: int) -> Iterator[str]:
+    while True:
+        yielded = False
+        with path.open("r", encoding="utf-8") as f:
+            for line in f:
+                line = line.strip()
+                if not line:
+                    continue
+                rec = json.loads(line)
+                txt = str(rec.get("text") or "").strip()
+                if len(txt) >= 30:
+                    yielded = True
+                    yield txt[:max_chars_per_doc] if max_chars_per_doc > 0 else txt
+        if not yielded:
+            return
+
+
+def _iter_hf_source(
+    repo: str, name: Optional[str], split: str, skip_docs: int, max_chars_per_doc: int
+) -> Iterator[Tuple[int, str]]:
+    from datasets import load_dataset
+
+    kwargs: Dict[str, Any] = {"split": split, "streaming": True}
+    ds = load_dataset(repo, name, **kwargs) if name else load_dataset(repo, **kwargs)
+    if skip_docs > 0 and hasattr(ds, "skip"):
+        ds = ds.skip(skip_docs)
+        doc_idx = skip_docs
+    else:
+        doc_idx = 0
+    for row in ds:
+        txt = str(row.get("text") or "").strip()
+        doc_idx += 1
+        if not is_clean_indonesian_text(txt):
+            continue
+        if max_chars_per_doc > 0 and len(txt) > max_chars_per_doc:
+            # Split long clean articles into bounded chunks so Wikipedia contributes full text.
+            for start in range(0, len(txt), max_chars_per_doc):
+                seg = txt[start : start + max_chars_per_doc].strip()
+                if len(seg) >= 120:
+                    yield doc_idx, seg
+        else:
+            yield doc_idx, txt
+
+
+def _write_state_atomic(state_path: Path, state: Dict[str, Any]) -> None:
+    tmp = state_path.with_suffix(".state.tmp")
+    tmp.write_text(json.dumps(state, indent=2), encoding="utf-8")
+    os.replace(tmp, state_path)
+
+
+def _batched_encode(
+    texts: List[str],
+    tokenizer: AllstatsBpeTokenizer,
+    pool: Optional[ProcessPoolExecutor],
+) -> List[List[int]]:
+    if pool is None or len(texts) < 16:
+        return [tokenizer.encode(t, add_bos=True, add_eos=True) for t in texts]
+    n_workers = getattr(pool, "_max_workers", 2)
+    step = max(8, (len(texts) + n_workers - 1) // n_workers)
+    slices = [texts[i : i + step] for i in range(0, len(texts), step)]
+    out: List[List[int]] = []
+    for part in pool.map(_encode_batch_worker, slices):
+        out.extend(part)
+    return out
+
+
+def build_streaming_tokens(args: argparse.Namespace) -> None:
+    bpe_path = Path(args.tokenizer)
+    tokenizer = AllstatsBpeTokenizer(bpe_path)
+    typecode = "H" if tokenizer.vocab_size <= 65535 else "I"
+    dtype_name = "uint16" if typecode == "H" else "uint32"
+    item_bytes = 2 if typecode == "H" else 4
+
+    out_dir = Path(args.out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    train_bin = out_dir / "train_tokens.bin"
+    val_bin = out_dir / "val_tokens.bin"
+    state_path = out_dir / "train_tokens.state.json"
+
+    state: Dict[str, Any] = {
+        "vocab_size": int(tokenizer.vocab_size),
+        "dtype": dtype_name,
+        "target_tokens": int(args.target_tokens),
+        "val_target_tokens": int(args.val_tokens),
+        "tokens_written": 0,
+        "val_tokens_written": 0,
+        "source_index": 0,
+        "docs_seen_in_source": 0,
+        "bps_docs_interleaved": 0,
+        "completed": False,
+    }
+
+    if state_path.exists() and train_bin.exists():
+        loaded = json.loads(state_path.read_text(encoding="utf-8"))
+        if (
+            loaded.get("vocab_size") == tokenizer.vocab_size
+            and loaded.get("dtype") == dtype_name
+        ):
+            state.update(loaded)
+            state["target_tokens"] = int(args.target_tokens)
+            state["val_target_tokens"] = int(args.val_tokens)
+            expected_train_bytes = int(state["tokens_written"]) * item_bytes
+            actual_train_bytes = train_bin.stat().st_size
+            if actual_train_bytes != expected_train_bytes:
+                # Truncate trailing partial flush back to committed token boundary.
+                with train_bin.open("r+b") as tf:
+                    tf.truncate(min(actual_train_bytes, expected_train_bytes))
+                state["tokens_written"] = train_bin.stat().st_size // item_bytes
+            if val_bin.exists():
+                expected_val_bytes = int(state["val_tokens_written"]) * item_bytes
+                actual_val_bytes = val_bin.stat().st_size
+                if actual_val_bytes != expected_val_bytes:
+                    with val_bin.open("r+b") as vf:
+                        vf.truncate(min(actual_val_bytes, expected_val_bytes))
+                    state["val_tokens_written"] = val_bin.stat().st_size // item_bytes
+            state["completed"] = (
+                int(state["tokens_written"]) >= int(args.target_tokens)
+                and int(state["val_tokens_written"]) >= int(args.val_tokens)
+            )
+            print(
+                f"[Resume Token Builder] {int(state['tokens_written']):,}/{int(args.target_tokens):,} "
+                f"train tokens, {int(state['val_tokens_written']):,}/{int(args.val_tokens):,} val tokens",
+                flush=True,
+            )
+        else:
+            print("[Warn] Tokenizer/dtype berubah, membangun ulang .bin dari awal...", flush=True)
+            train_bin.unlink(missing_ok=True)
+            val_bin.unlink(missing_ok=True)
+
+    if state["completed"]:
+        print(
+            f"[Token Builder] Target tercapai! train={int(state['tokens_written']):,} tokens "
+            f"({train_bin.stat().st_size / (1024**3):.2f} GB) | val={int(state['val_tokens_written']):,} tokens.",
+            flush=True,
+        )
+        return
+
+    bps_chunks = load_bps_token_chunks(
+        Path(args.bps_jsonl) if args.bps_jsonl else None, tokenizer
+    )
+    bps_val_chunks = load_bps_token_chunks(
+        Path(args.bps_val_jsonl) if args.bps_val_jsonl else None, tokenizer
+    )
+    rng = random.Random(args.seed + int(state["tokens_written"]))
+    if bps_chunks:
+        print(f"  [BPS Pool] {len(bps_chunks):,} train chunks siap disisipkan (ratio={args.bps_ratio:.2f})", flush=True)
+
+    t_start = time.perf_counter()
+    start_tokens = int(state["tokens_written"])
+    pass_tokens = 0
+    next_save_at = start_tokens + max(1, int(args.save_every_tokens))
+    next_log_at = start_tokens + max(1, min(int(args.save_every_tokens), int(args.target_tokens) // 40))
+
+    workers = max(1, int(args.workers))
+    pool_ctx: Optional[ProcessPoolExecutor] = (
+        ProcessPoolExecutor(max_workers=workers, initializer=_init_worker, initargs=(str(bpe_path),))
+        if workers > 1
+        else None
+    )
+
+    train_buf = array.array(typecode)
+    val_buf = array.array(typecode)
+    bps_idx = int(state.get("bps_docs_interleaved", 0)) % max(1, len(bps_chunks))
+    bps_val_idx = 0
+
+    def flush_buffers(tf: Any, vf: Any, force_state: bool = False) -> None:
+        nonlocal next_save_at
+        if train_buf:
+            train_buf.tofile(tf)
+            tf.flush()
+            state["tokens_written"] = int(state["tokens_written"]) + len(train_buf)
+            del train_buf[:]
+        if val_buf:
+            val_buf.tofile(vf)
+            vf.flush()
+            state["val_tokens_written"] = int(state["val_tokens_written"]) + len(val_buf)
+            del val_buf[:]
+        if force_state or int(state["tokens_written"]) >= next_save_at:
+            _write_state_atomic(state_path, state)
+            next_save_at = int(state["tokens_written"]) + max(1, int(args.save_every_tokens))
+
+    def append_bps_interleave(token_target_budget: int) -> None:
+        nonlocal bps_idx
+        if not bps_chunks or args.bps_ratio <= 0.0:
+            return
+        added = 0
+        while added < token_target_budget:
+            c = bps_chunks[bps_idx % len(bps_chunks)]
+            train_buf.extend(c)
+            added += len(c)
+            bps_idx += 1
+            state["bps_docs_interleaved"] = int(state["bps_docs_interleaved"]) + 1
+
+    try:
+        with train_bin.open("ab") as tf, val_bin.open("ab") as vf:
+            # Ensure initial BPS val coverage so val_tokens reaches target reliably.
+            while (
+                int(state["val_tokens_written"]) + len(val_buf) < int(args.val_tokens) // 4
+                and bps_val_chunks
+            ):
+                c = bps_val_chunks[bps_val_idx % len(bps_val_chunks)]
+                val_buf.extend(c)
+                bps_val_idx += 1
+                if bps_val_idx >= len(bps_val_chunks):
+                    break
+
+            def process_text_batch(batch_texts: List[str], src_doc_pos: int) -> bool:
+                nonlocal pass_tokens, next_log_at
+                state["docs_seen_in_source"] = src_doc_pos
+                encoded_list = _batched_encode(batch_texts, tokenizer, pool_ctx)
+                stream_tok_added = 0
+                for seq in encoded_list:
+                    cur_tr_now = int(state["tokens_written"]) + len(train_buf)
+                    cur_va_now = int(state["val_tokens_written"]) + len(val_buf)
+                    need_val = cur_va_now < int(args.val_tokens)
+                    if need_val and (cur_tr_now >= int(args.target_tokens) or rng.random() < 0.04):
+                        val_buf.extend(seq)
+                    elif cur_tr_now < int(args.target_tokens):
+                        train_buf.extend(seq)
+                        stream_tok_added += len(seq)
+
+                if args.bps_ratio > 0.0 and bps_chunks and stream_tok_added > 0:
+                    bps_budget = int(stream_tok_added * (args.bps_ratio / max(1e-6, 1.0 - args.bps_ratio)))
+                    append_bps_interleave(bps_budget)
+
+                cur_train = int(state["tokens_written"]) + len(train_buf)
+                pass_tokens = cur_train - start_tokens
+                if len(train_buf) >= 262_144 or cur_train >= int(args.target_tokens):
+                    flush_buffers(tf, vf, force_state=(cur_train >= next_save_at))
+
+                if cur_train >= next_log_at or cur_train >= int(args.target_tokens):
+                    dt = max(time.perf_counter() - t_start, 1e-6)
+                    tok_s = pass_tokens / dt
+                    rem = max(0, int(args.target_tokens) - cur_train)
+                    eta = rem / max(tok_s, 1.0)
+                    mb = (cur_train * item_bytes) / (1024 * 1024)
+                    pct = (100.0 * min(cur_train, int(args.target_tokens))) / max(1, int(args.target_tokens))
+                    print(
+                        f"  [StreamBin] {fmt_bar(cur_train, int(args.target_tokens))} {pct:5.1f}% "
+                        f"({cur_train:,}/{int(args.target_tokens):,} tok, {mb:.1f} MB) | "
+                        f"val={int(state['val_tokens_written']) + len(val_buf):,} | {tok_s:,.0f} tok/s | ETA {eta/60.0:.1f}m",
+                        flush=True,
+                    )
+                    next_log_at = cur_train + max(1, min(int(args.save_every_tokens), int(args.target_tokens) // 40))
+
+                if args.max_pass_tokens > 0 and pass_tokens >= int(args.max_pass_tokens):
+                    return True
+                if cur_train >= int(args.target_tokens) and (int(state["val_tokens_written"]) + len(val_buf)) >= int(args.val_tokens):
+                    return True
+                return False
+
+            if args.no_hf:
+                off_path = Path(args.offline_jsonl) if args.offline_jsonl else Path(args.bps_jsonl)
+                print(f"[Token Builder] Mode offline lokal dari {off_path}...", flush=True)
+                batch: List[str] = []
+                for idx_off, txt in enumerate(_iter_offline_jsonl(off_path, args.max_chars_per_doc), 1):
+                    batch.append(txt)
+                    if len(batch) >= args.batch_docs:
+                        stop = process_text_batch(batch, idx_off)
+                        batch.clear()
+                        if stop:
+                            break
+                if batch and not (
+                    (args.max_pass_tokens > 0 and pass_tokens >= int(args.max_pass_tokens))
+                    or (int(state["tokens_written"]) + len(train_buf) >= int(args.target_tokens))
+                ):
+                    process_text_batch(batch, int(state["docs_seen_in_source"]) + len(batch))
+            else:
+                for src_i in range(int(state["source_index"]), len(DEFAULT_HF_SOURCES)):
+                    repo, name, split = DEFAULT_HF_SOURCES[src_i]
+                    skip_n = int(state["docs_seen_in_source"]) if src_i == int(state["source_index"]) else 0
+                    state["source_index"] = src_i
+                    print(
+                        f"[Token Builder] Streaming sumber {src_i + 1}/{len(DEFAULT_HF_SOURCES)}: "
+                        f"{repo} ({name or 'default'}, skip={skip_n:,})...",
+                        flush=True,
+                    )
+                    batch = []
+                    stopped_early = False
+                    try:
+                        last_pos = skip_n
+                        for doc_pos, txt in _iter_hf_source(repo, name, split, skip_n, args.max_chars_per_doc):
+                            last_pos = doc_pos
+                            batch.append(txt)
+                            if len(batch) >= args.batch_docs:
+                                stopped_early = process_text_batch(batch, doc_pos)
+                                batch.clear()
+                                if stopped_early:
+                                    break
+                        if batch and not stopped_early:
+                            stopped_early = process_text_batch(batch, last_pos)
+                    except Exception as exc:
+                        print(f"  [Warn] Sumber {repo} terhenti ({exc}), lanjut sumber berikutnya...", flush=True)
+                        if batch:
+                            stopped_early = process_text_batch(batch, int(state["docs_seen_in_source"]))
+                    if stopped_early:
+                        break
+                    state["docs_seen_in_source"] = 0
+
+                # Top up val buffer if needed and fill remaining target from BPS if all HF streams ended early.
+                while (int(state["val_tokens_written"]) + len(val_buf)) < int(args.val_tokens) and bps_val_chunks:
+                    val_buf.extend(bps_val_chunks[bps_val_idx % len(bps_val_chunks)])
+                    bps_val_idx += 1
+
+            flush_buffers(tf, vf, force_state=True)
+            state["completed"] = (
+                int(state["tokens_written"]) >= int(args.target_tokens)
+                and int(state["val_tokens_written"]) >= int(args.val_tokens)
+            )
+            _write_state_atomic(state_path, state)
+    finally:
+        if pool_ctx is not None:
+            pool_ctx.shutdown(wait=True)
+
+    print(
+        f"[Token Builder] Selesai sesi: train={int(state['tokens_written']):,}/{int(args.target_tokens):,} tok "
+        f"({train_bin.stat().st_size / (1024 * 1024):.2f} MB), "
+        f"val={int(state['val_tokens_written']):,} tok | completed={state['completed']}",
+        flush=True,
+    )
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Allstats Streaming Binary Token Builder (uint16/uint32)")
+    parser.add_argument("--tokenizer", default="checkpoints/bpe_v0.2.json")
+    parser.add_argument("--out-dir", default="data/pretrain_tokens")
+    parser.add_argument("--target-tokens", type=int, default=2_200_000_000)
+    parser.add_argument("--val-tokens", type=int, default=2_000_000)
+    parser.add_argument("--bps-jsonl", default="data/processed/allstats_v0.2/train.jsonl")
+    parser.add_argument("--bps-val-jsonl", default="data/processed/allstats_v0.2/validation.jsonl")
+    parser.add_argument("--bps-ratio", type=float, default=0.08, help="Fraction of BPS tokens interleaved during streaming")
+    parser.add_argument("--save-every-tokens", type=int, default=5_000_000)
+    parser.add_argument("--batch-docs", type=int, default=128)
+    parser.add_argument("--max-chars-per-doc", type=int, default=2400)
+    parser.add_argument("--workers", type=int, default=min(2, os.cpu_count() or 1))
+    parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--no-hf", action="store_true", help="Skip HuggingFace streams and use --offline-jsonl/--bps-jsonl only")
+    parser.add_argument("--offline-jsonl", default="", help="Optional JSONL path when --no-hf is used")
+    parser.add_argument("--max-pass-tokens", type=int, default=0, help="Optional cap per run for incremental resume tests")
+    args = parser.parse_args()
+    build_streaming_tokens(args)
+
+
+if __name__ == "__main__":
+    main()
