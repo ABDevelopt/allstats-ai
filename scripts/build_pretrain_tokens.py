@@ -38,6 +38,11 @@ DEFAULT_HF_SOURCES: List[Tuple[str, Optional[str], str]] = [
     ("allenai/c4", "id", "train"),
 ]
 
+CODE_HF_SOURCES: List[Tuple[str, Optional[str], str]] = [
+    ("codeparrot/codeparrot-clean", None, "train"),
+    ("bigcode/the-stack-smol", None, "train"),
+]
+
 _WORKER_TOK: Optional[AllstatsBpeTokenizer] = None
 
 
@@ -59,6 +64,15 @@ def is_clean_indonesian_text(text: str, min_chars: int = 120) -> bool:
     printable = sum(1 for ch in sample if ch.isalpha() or ch.isspace() or ch in ".,;:!?()-/%'\"0123456789")
     alpha = sum(1 for ch in sample if ch.isalpha())
     return (printable / len(sample)) >= 0.85 and (alpha / len(sample)) >= 0.45
+
+
+def is_clean_code_text(text: str, min_chars: int = 80) -> bool:
+    if len(text) < min_chars:
+        return False
+    sample = text[:512]
+    printable = sum(1 for ch in sample if ch == "\n" or ch == "\t" or (32 <= ord(ch) <= 126))
+    non_ws = sum(1 for ch in sample if not ch.isspace())
+    return (printable / len(sample)) >= 0.90 and non_ws >= 30
 
 
 def load_bps_token_chunks(
@@ -100,7 +114,12 @@ def _iter_offline_jsonl(path: Path, max_chars_per_doc: int) -> Iterator[str]:
 
 
 def _iter_hf_source(
-    repo: str, name: Optional[str], split: str, skip_docs: int, max_chars_per_doc: int
+    repo: str,
+    name: Optional[str],
+    split: str,
+    skip_docs: int,
+    max_chars_per_doc: int,
+    is_code: bool = False,
 ) -> Iterator[Tuple[int, str]]:
     from datasets import load_dataset
 
@@ -112,15 +131,19 @@ def _iter_hf_source(
     else:
         doc_idx = 0
     for row in ds:
-        txt = str(row.get("text") or "").strip()
+        raw = row.get("content") or row.get("text") if is_code else row.get("text")
+        txt = str(raw or "").strip() if not is_code else str(raw or "").rstrip()
         doc_idx += 1
-        if not is_clean_indonesian_text(txt):
+        ok = is_clean_code_text(txt) if is_code else is_clean_indonesian_text(txt)
+        if not ok:
             continue
         if max_chars_per_doc > 0 and len(txt) > max_chars_per_doc:
-            # Split long clean articles into bounded chunks so Wikipedia contributes full text.
+            # Split long clean articles/files into bounded chunks so full text contributes.
             for start in range(0, len(txt), max_chars_per_doc):
-                seg = txt[start : start + max_chars_per_doc].strip()
-                if len(seg) >= 120:
+                seg = txt[start : start + max_chars_per_doc]
+                if not is_code:
+                    seg = seg.strip()
+                if len(seg) >= (80 if is_code else 120):
                     yield doc_idx, seg
         else:
             yield doc_idx, txt
@@ -170,6 +193,9 @@ def build_streaming_tokens(args: argparse.Namespace) -> None:
         "val_tokens_written": 0,
         "source_index": 0,
         "docs_seen_in_source": 0,
+        "code_source_index": 0,
+        "code_docs_seen": 0,
+        "code_tokens_written": 0,
         "bps_docs_interleaved": 0,
         "completed": False,
     }
@@ -288,9 +314,14 @@ def build_streaming_tokens(args: argparse.Namespace) -> None:
                 if bps_val_idx >= len(bps_val_chunks):
                     break
 
-            def process_text_batch(batch_texts: List[str], src_doc_pos: int) -> bool:
+            def process_text_batch(
+                batch_texts: List[str], src_doc_pos: int, stream_kind: str = "id"
+            ) -> bool:
                 nonlocal pass_tokens, next_log_at
-                state["docs_seen_in_source"] = src_doc_pos
+                if stream_kind == "code":
+                    state["code_docs_seen"] = src_doc_pos
+                else:
+                    state["docs_seen_in_source"] = src_doc_pos
                 encoded_list = _batched_encode(batch_texts, tokenizer, pool_ctx)
                 stream_tok_added = 0
                 for seq in encoded_list:
@@ -303,7 +334,9 @@ def build_streaming_tokens(args: argparse.Namespace) -> None:
                         train_buf.extend(seq)
                         stream_tok_added += len(seq)
 
-                if args.bps_ratio > 0.0 and bps_chunks and stream_tok_added > 0:
+                if stream_kind == "code":
+                    state["code_tokens_written"] = int(state.get("code_tokens_written", 0)) + stream_tok_added
+                elif args.bps_ratio > 0.0 and bps_chunks and stream_tok_added > 0:
                     bps_budget = int(stream_tok_added * (args.bps_ratio / max(1e-6, 1.0 - args.bps_ratio)))
                     append_bps_interleave(bps_budget)
 
@@ -319,10 +352,12 @@ def build_streaming_tokens(args: argparse.Namespace) -> None:
                     eta = rem / max(tok_s, 1.0)
                     mb = (cur_train * item_bytes) / (1024 * 1024)
                     pct = (100.0 * min(cur_train, int(args.target_tokens))) / max(1, int(args.target_tokens))
+                    code_m = int(state.get("code_tokens_written", 0)) / 1_000_000.0
                     print(
                         f"  [StreamBin] {fmt_bar(cur_train, int(args.target_tokens))} {pct:5.1f}% "
                         f"({cur_train:,}/{int(args.target_tokens):,} tok, {mb:.1f} MB) | "
-                        f"val={int(state['val_tokens_written']) + len(val_buf):,} | {tok_s:,.0f} tok/s | ETA {eta/60.0:.1f}m",
+                        f"code={code_m:.1f}M | val={int(state['val_tokens_written']) + len(val_buf):,} | "
+                        f"{tok_s:,.0f} tok/s | ETA {eta/60.0:.1f}m",
                         flush=True,
                     )
                     next_log_at = cur_train + max(1, min(int(args.save_every_tokens), int(args.target_tokens) // 40))
@@ -333,6 +368,51 @@ def build_streaming_tokens(args: argparse.Namespace) -> None:
                     return True
                 return False
 
+            def _code_chunk_generator(offline_path: Optional[Path]) -> Iterator[Tuple[int, str]]:
+                if offline_path is not None and offline_path.exists():
+                    for idx_c, txt in enumerate(_iter_offline_jsonl(offline_path, args.max_chars_per_doc), 1):
+                        yield idx_c, txt
+                    return
+                for c_idx in range(int(state.get("code_source_index", 0)), len(CODE_HF_SOURCES)):
+                    repo, name, split = CODE_HF_SOURCES[c_idx]
+                    skip_c = int(state.get("code_docs_seen", 0)) if c_idx == int(state.get("code_source_index", 0)) else 0
+                    state["code_source_index"] = c_idx
+                    print(f"[Token Builder] Stream kode {c_idx + 1}/{len(CODE_HF_SOURCES)}: {repo} (skip={skip_c:,})...", flush=True)
+                    try:
+                        for doc_pos, seg in _iter_hf_source(repo, name, split, skip_c, args.max_chars_per_doc, is_code=True):
+                            yield doc_pos, seg
+                    except Exception as exc:
+                        print(f"  [Warn] Sumber kode {repo} terhenti ({exc}), lanjut sumber kode berikutnya...", flush=True)
+                    state["code_docs_seen"] = 0
+
+            code_iter = _code_chunk_generator(Path(args.offline_code_jsonl) if args.offline_code_jsonl else None) if args.code_ratio > 0.0 else None
+            code_exhausted = code_iter is None
+
+            def maybe_interleave_code() -> bool:
+                nonlocal code_exhausted
+                if code_exhausted or code_iter is None or args.code_ratio <= 0.0:
+                    return False
+                cur_tr = int(state["tokens_written"]) + len(train_buf)
+                cur_cd = int(state.get("code_tokens_written", 0))
+                while (cur_cd / max(1, cur_tr + 1)) < args.code_ratio:
+                    cbatch: List[str] = []
+                    c_last = int(state.get("code_docs_seen", 0))
+                    try:
+                        for _ in range(args.batch_docs):
+                            c_last, c_txt = next(code_iter)
+                            cbatch.append(c_txt)
+                    except StopIteration:
+                        code_exhausted = True
+                    if not cbatch:
+                        break
+                    if process_text_batch(cbatch, c_last, stream_kind="code"):
+                        return True
+                    cur_tr = int(state["tokens_written"]) + len(train_buf)
+                    cur_cd = int(state.get("code_tokens_written", 0))
+                    if code_exhausted:
+                        break
+                return False
+
             if args.no_hf:
                 off_path = Path(args.offline_jsonl) if args.offline_jsonl else Path(args.bps_jsonl)
                 print(f"[Token Builder] Mode offline lokal dari {off_path}...", flush=True)
@@ -340,15 +420,16 @@ def build_streaming_tokens(args: argparse.Namespace) -> None:
                 for idx_off, txt in enumerate(_iter_offline_jsonl(off_path, args.max_chars_per_doc), 1):
                     batch.append(txt)
                     if len(batch) >= args.batch_docs:
-                        stop = process_text_batch(batch, idx_off)
+                        stop = process_text_batch(batch, idx_off, stream_kind="id")
                         batch.clear()
-                        if stop:
+                        if stop or maybe_interleave_code():
                             break
                 if batch and not (
                     (args.max_pass_tokens > 0 and pass_tokens >= int(args.max_pass_tokens))
                     or (int(state["tokens_written"]) + len(train_buf) >= int(args.target_tokens))
                 ):
-                    process_text_batch(batch, int(state["docs_seen_in_source"]) + len(batch))
+                    process_text_batch(batch, int(state["docs_seen_in_source"]) + len(batch), stream_kind="id")
+                    maybe_interleave_code()
             else:
                 for src_i in range(int(state["source_index"]), len(DEFAULT_HF_SOURCES)):
                     repo, name, split = DEFAULT_HF_SOURCES[src_i]
@@ -367,16 +448,17 @@ def build_streaming_tokens(args: argparse.Namespace) -> None:
                             last_pos = doc_pos
                             batch.append(txt)
                             if len(batch) >= args.batch_docs:
-                                stopped_early = process_text_batch(batch, doc_pos)
+                                stopped_early = process_text_batch(batch, doc_pos, stream_kind="id")
                                 batch.clear()
-                                if stopped_early:
+                                if stopped_early or maybe_interleave_code():
+                                    stopped_early = True
                                     break
                         if batch and not stopped_early:
-                            stopped_early = process_text_batch(batch, last_pos)
+                            stopped_early = process_text_batch(batch, last_pos, stream_kind="id") or maybe_interleave_code()
                     except Exception as exc:
                         print(f"  [Warn] Sumber {repo} terhenti ({exc}), lanjut sumber berikutnya...", flush=True)
                         if batch:
-                            stopped_early = process_text_batch(batch, int(state["docs_seen_in_source"]))
+                            stopped_early = process_text_batch(batch, int(state["docs_seen_in_source"]), stream_kind="id")
                     if stopped_early:
                         break
                     state["docs_seen_in_source"] = 0
@@ -413,6 +495,8 @@ def main() -> None:
     parser.add_argument("--bps-jsonl", default="data/processed/allstats_v0.2/train.jsonl")
     parser.add_argument("--bps-val-jsonl", default="data/processed/allstats_v0.2/validation.jsonl")
     parser.add_argument("--bps-ratio", type=float, default=0.08, help="Fraction of BPS tokens interleaved during streaming")
+    parser.add_argument("--code-ratio", type=float, default=0.0, help="Fraction of source code tokens interleaved from codeparrot/the-stack-smol")
+    parser.add_argument("--offline-code-jsonl", default="", help="Optional code JSONL path when --no-hf is used")
     parser.add_argument("--save-every-tokens", type=int, default=5_000_000)
     parser.add_argument("--batch-docs", type=int, default=128)
     parser.add_argument("--max-chars-per-doc", type=int, default=2400)

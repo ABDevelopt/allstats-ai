@@ -493,6 +493,7 @@ class AllstatsTransformerDecoder(nn.Module):
     def __init__(self, cfg: Dict[str, float | int]) -> None:
         super().__init__()
         self.cfg = cfg
+        self.grad_checkpoint = False
         v = int(cfg["vocab_size"])
         d = int(cfg["d_model"])
         l = int(cfg["n_layers"])
@@ -514,7 +515,12 @@ class AllstatsTransformerDecoder(nn.Module):
     def forward(self, input_ids: torch.Tensor) -> torch.Tensor:
         x = self.token_emb(input_ids)
         for blk in self.blocks:
-            x = blk(x, self.cos, self.sin)
+            if self.grad_checkpoint and self.training:
+                x = torch.utils.checkpoint.checkpoint(
+                    blk, x, self.cos, self.sin, use_reentrant=False
+                )
+            else:
+                x = blk(x, self.cos, self.sin)
         return self.lm_head(self.final_norm(x))
 
     @torch.no_grad()
@@ -929,6 +935,7 @@ def main() -> None:
     parser.add_argument("--resume", default="", help="Optional .safetensors checkpoint to resume")
     parser.add_argument("--token-cache-dir", default="", help="Optional dir to cache binary uint16/uint32 pretrain tokens for fast reload")
     parser.add_argument("--compile", action="store_true", help="Enable torch.compile(model) on CUDA")
+    parser.add_argument("--grad-checkpoint", action="store_true", help="Enable activation checkpointing to fit larger models in VRAM")
     parser.add_argument("--output", default="checkpoints/gpu_bridge_micro.safetensors")
     parser.add_argument("--export-parity-json", default="")
     args = parser.parse_args()
@@ -968,6 +975,7 @@ def main() -> None:
     seq_len = min(args.seq_len, int(cfg["max_seq_len"])) if args.seq_len > 0 else int(cfg["max_seq_len"])
 
     raw_model = AllstatsTransformerDecoder(cfg).to(device)
+    raw_model.grad_checkpoint = bool(args.grad_checkpoint)
     resumed_step = 0
     if args.resume:
         meta = load_allstats_safetensors_into(Path(args.resume), raw_model)
@@ -1012,8 +1020,8 @@ def main() -> None:
         f"[Stage 1/4] Model siap: family={args.family} | mode={args.mode} | device={device} "
         f"(amp={use_amp}, dtype={amp_dtype if use_amp else torch.float32}) | "
         f"params={n_params:,} | vocab={cfg['vocab_size']} | seq_len={seq_len}\n"
-        f"            opt=[sdpa=True, compile={compiled}, fused_adamw={fused_adamw}, "
-        f"grad_scaler={use_grad_scaler}, tok_cache={cache_dir is not None}]",
+        f"            opt=[sdpa=True, compile={compiled}, grad_ckpt={raw_model.grad_checkpoint}, "
+        f"fused_adamw={fused_adamw}, grad_scaler={use_grad_scaler}, tok_cache={cache_dir is not None}]",
         flush=True,
     )
 
