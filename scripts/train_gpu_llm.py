@@ -32,6 +32,7 @@ import struct
 import time
 from typing import Dict, List, Optional, Set, Tuple
 
+import numpy as np
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -338,6 +339,7 @@ class AllstatsBpeTokenizer:
     """Pure-Python loader/encoder for `checkpoints/bpe_v0.1.json` / `bpe_v0.2.json`."""
 
     def __init__(self, json_path: Path) -> None:
+        self.source_path = json_path
         raw = json.loads(json_path.read_text(encoding="utf-8"))
         merges_raw = raw["merges"]
         self.vocab_bytes: List[bytes] = [b"<pad>", b"<unk>", b"<bos>", b"<eos>"] + [
@@ -409,8 +411,10 @@ class RMSNorm(nn.Module):
         self.eps = eps
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        mean_sq = x.pow(2).mean(dim=-1, keepdim=True)
-        return x * torch.rsqrt(mean_sq + self.eps) * self.gamma
+        x_fp32 = x.float()
+        mean_sq = x_fp32.pow(2).mean(dim=-1, keepdim=True)
+        normed = (x_fp32 * torch.rsqrt(mean_sq + self.eps)).to(x.dtype)
+        return normed * self.gamma
 
 
 def precompute_rope(max_seq_len: int, head_dim: int, base: float) -> Tuple[torch.Tensor, torch.Tensor]:
@@ -425,8 +429,8 @@ def precompute_rope(max_seq_len: int, head_dim: int, base: float) -> Tuple[torch
 def apply_rope(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
     t = x.size(2)
     half = x.size(3) // 2
-    c = cos[:t, :].unsqueeze(0).unsqueeze(0)
-    s = sin[:t, :].unsqueeze(0).unsqueeze(0)
+    c = cos[:t, :].to(dtype=x.dtype).unsqueeze(0).unsqueeze(0)
+    s = sin[:t, :].to(dtype=x.dtype).unsqueeze(0).unsqueeze(0)
     x0 = x[..., :half]
     x1 = x[..., half:]
     return torch.cat([x0 * c - x1 * s, x0 * s + x1 * c], dim=-1)
@@ -442,9 +446,7 @@ class MultiHeadAttention(nn.Module):
         self.wv = nn.Linear(d_model, d_model, bias=False)
         self.wo = nn.Linear(d_model, d_model, bias=False)
 
-    def forward(
-        self, x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor, mask: torch.Tensor
-    ) -> torch.Tensor:
+    def forward(self, x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
         b, t, d = x.shape
         q = self.wq(x).view(b, t, self.n_heads, self.head_dim).transpose(1, 2)
         k = self.wk(x).view(b, t, self.n_heads, self.head_dim).transpose(1, 2)
@@ -453,10 +455,12 @@ class MultiHeadAttention(nn.Module):
         q = apply_rope(q, cos, sin)
         k = apply_rope(k, cos, sin)
 
-        scale = 1.0 / math.sqrt(self.head_dim)
-        scores = torch.matmul(q, k.transpose(-2, -1)) * scale + mask[:t, :t]
-        attn = F.softmax(scores, dim=-1)
-        ctx = torch.matmul(attn, v).transpose(1, 2).contiguous().view(b, t, d)
+        ctx = (
+            F.scaled_dot_product_attention(q, k, v, is_causal=True)
+            .transpose(1, 2)
+            .contiguous()
+            .view(b, t, d)
+        )
         return self.wo(ctx)
 
 
@@ -479,10 +483,8 @@ class TransformerBlock(nn.Module):
         self.norm2 = RMSNorm(d_model, rms_eps)
         self.ffn = SwiGluFfn(d_model, ffn_dim)
 
-    def forward(
-        self, x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor, mask: torch.Tensor
-    ) -> torch.Tensor:
-        x = x + self.attn(self.norm1(x), cos, sin, mask)
+    def forward(self, x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
+        x = x + self.attn(self.norm1(x), cos, sin)
         return x + self.ffn(self.norm2(x))
 
 
@@ -505,15 +507,13 @@ class AllstatsTransformerDecoder(nn.Module):
         self.lm_head = nn.Linear(d, v, bias=False)
 
         cos, sin = precompute_rope(max_seq, d // h, base)
-        mask = torch.triu(torch.full((max_seq, max_seq), -1e9, dtype=torch.float32), diagonal=1)
         self.register_buffer("cos", cos, persistent=False)
         self.register_buffer("sin", sin, persistent=False)
-        self.register_buffer("causal_mask", mask, persistent=False)
 
     def forward(self, input_ids: torch.Tensor) -> torch.Tensor:
         x = self.token_emb(input_ids)
         for blk in self.blocks:
-            x = blk(x, self.cos, self.sin, self.causal_mask)
+            x = blk(x, self.cos, self.sin)
         return self.lm_head(self.final_norm(x))
 
     @torch.no_grad()
@@ -683,6 +683,71 @@ def load_pretrain_tokens(
     return tokens
 
 
+def load_or_build_token_stream(
+    jsonl_path: Path,
+    tokenizer: AllstatsBpeTokenizer,
+    limit: int,
+    cache_dir: Optional[Path],
+    label: str = "train",
+) -> np.ndarray:
+    """Loads pre-tokenized uint16/uint32 binary memmap from cache or builds it atomically."""
+    np_dtype = np.uint16 if tokenizer.vocab_size <= 65535 else np.uint32
+    dtype_name = "uint16" if np_dtype == np.uint16 else "uint32"
+
+    if cache_dir is None:
+        toks = load_pretrain_tokens(jsonl_path, tokenizer, limit, label=label)
+        return np.asarray(toks, dtype=np_dtype)
+
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    src_st = jsonl_path.stat()
+    tok_st = tokenizer.source_path.stat()
+    sig = {
+        "src_size": int(src_st.st_size),
+        "src_mtime_ns": int(src_st.st_mtime_ns),
+        "tok_size": int(tok_st.st_size),
+        "tok_mtime_ns": int(tok_st.st_mtime_ns),
+        "vocab_size": int(tokenizer.vocab_size),
+        "limit": int(limit),
+        "dtype": dtype_name,
+    }
+    stem = f"{jsonl_path.stem}_{label}_v{tokenizer.vocab_size}_lim{limit}_{dtype_name}"
+    bin_path = cache_dir / f"{stem}.bin"
+    meta_path = cache_dir / f"{stem}.meta.json"
+
+    if bin_path.exists() and meta_path.exists():
+        try:
+            t_hit = time.perf_counter()
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+            sig_ok = all(meta.get(k) == v for k, v in sig.items())
+            expected_bytes = int(meta.get("num_tokens", -1)) * np.dtype(np_dtype).itemsize
+            if sig_ok and bin_path.stat().st_size == expected_bytes:
+                arr = np.memmap(bin_path, dtype=np_dtype, mode="r")
+                dt_ms = (time.perf_counter() - t_hit) * 1000.0
+                print(
+                    f"  [Cache HIT {label}] {len(arr):,} tokens dimuat dalam {dt_ms:.1f} ms ({bin_path})",
+                    flush=True,
+                )
+                return arr
+        except Exception:
+            pass
+
+    toks = load_pretrain_tokens(jsonl_path, tokenizer, limit, label=label)
+    arr = np.asarray(toks, dtype=np_dtype)
+    tmp_bin = bin_path.with_suffix(".bin.tmp")
+    tmp_meta = meta_path.with_suffix(".meta.tmp")
+    arr.tofile(tmp_bin)
+    os.replace(tmp_bin, bin_path)
+    meta_payload = dict(sig)
+    meta_payload["num_tokens"] = int(arr.size)
+    tmp_meta.write_text(json.dumps(meta_payload, indent=2), encoding="utf-8")
+    os.replace(tmp_meta, meta_path)
+    print(
+        f"  [Cache SAVE {label}] {arr.size:,} tokens ({bin_path.stat().st_size / (1024 * 1024):.2f} MB) -> {bin_path}",
+        flush=True,
+    )
+    return np.memmap(bin_path, dtype=np_dtype, mode="r")
+
+
 def _encode_chat_messages(
     messages: List[Dict[str, str]], tokenizer: AllstatsBpeTokenizer, seq_len: int
 ) -> Optional[Tuple[List[int], List[int]]]:
@@ -809,11 +874,14 @@ def main() -> None:
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--max-docs", type=int, default=0, help="0 = load all docs")
     parser.add_argument("--resume", default="", help="Optional .safetensors checkpoint to resume")
+    parser.add_argument("--token-cache-dir", default="", help="Optional dir to cache binary uint16/uint32 pretrain tokens for fast reload")
+    parser.add_argument("--compile", action="store_true", help="Enable torch.compile(model) on CUDA")
     parser.add_argument("--output", default="checkpoints/gpu_bridge_micro.safetensors")
     parser.add_argument("--export-parity-json", default="")
     args = parser.parse_args()
 
     random.seed(args.seed)
+    np.random.seed(args.seed)
     torch.manual_seed(args.seed)
 
     if args.train_bpe_out:
@@ -833,48 +901,92 @@ def main() -> None:
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     use_amp = device.type == "cuda"
+    if use_amp:
+        try:
+            torch.set_float32_matmul_precision("high")
+        except Exception:
+            pass
     amp_dtype = torch.bfloat16 if (use_amp and torch.cuda.is_bf16_supported()) else torch.float16
+    use_grad_scaler = bool(use_amp and amp_dtype == torch.float16)
 
     tokenizer = AllstatsBpeTokenizer(Path(args.tokenizer))
     cfg = dict(LLM_PRESETS[args.family])
     cfg["vocab_size"] = tokenizer.vocab_size
     seq_len = min(args.seq_len, int(cfg["max_seq_len"])) if args.seq_len > 0 else int(cfg["max_seq_len"])
 
-    model = AllstatsTransformerDecoder(cfg).to(device)
+    raw_model = AllstatsTransformerDecoder(cfg).to(device)
     resumed_step = 0
     if args.resume:
-        meta = load_allstats_safetensors_into(Path(args.resume), model)
+        meta = load_allstats_safetensors_into(Path(args.resume), raw_model)
         resumed_step = int(meta.get("step", "0"))
         print(f"Resumed weights from {args.resume} (previous step={resumed_step})")
 
-    n_params = sum(p.numel() for p in model.parameters())
+    model: nn.Module = raw_model
+    compiled = False
+    if args.compile and device.type == "cuda":
+        try:
+            try:
+                torch._dynamo.config.suppress_errors = True
+            except AttributeError:
+                pass
+            model = torch.compile(raw_model)
+            compiled = True
+        except Exception as exc:
+            print(f"[Warn] torch.compile gagal, fallback ke eager mode: {exc}", flush=True)
+            model = raw_model
+
+    fused_adamw = False
+    if device.type == "cuda":
+        try:
+            optimizer = torch.optim.AdamW(
+                raw_model.parameters(), lr=args.lr, betas=(0.9, 0.95), weight_decay=0.1, fused=True
+            )
+            fused_adamw = True
+        except (TypeError, RuntimeError):
+            optimizer = torch.optim.AdamW(
+                raw_model.parameters(), lr=args.lr, betas=(0.9, 0.95), weight_decay=0.1
+            )
+    else:
+        optimizer = torch.optim.AdamW(
+            raw_model.parameters(), lr=args.lr, betas=(0.9, 0.95), weight_decay=0.1
+        )
+    scaler = torch.amp.GradScaler("cuda", enabled=use_grad_scaler)
+
+    n_params = sum(p.numel() for p in raw_model.parameters())
+    cache_dir = Path(args.token_cache_dir) if args.token_cache_dir else None
     print(
         f"=== Allstats GPU Scaling Trainer ===\n"
         f"[Stage 1/4] Model siap: family={args.family} | mode={args.mode} | device={device} (amp={use_amp}) | "
-        f"params={n_params:,} | vocab={cfg['vocab_size']} | seq_len={seq_len}",
+        f"params={n_params:,} | vocab={cfg['vocab_size']} | seq_len={seq_len}\n"
+        f"            opt=[sdpa=True, compile={compiled}, fused_adamw={fused_adamw}, "
+        f"grad_scaler={use_grad_scaler}, tok_cache={cache_dir is not None}]",
         flush=True,
     )
 
     doc_limit = args.max_docs if args.max_docs > 0 else (500 if args.steps <= 25 else 0)
     print(f"[Stage 2/4] Memuat & mentokenisasi dataset ({args.mode})...", flush=True)
     t_load = time.perf_counter()
-    train_stream: List[int] = []
-    val_stream: List[int] = []
-    sft_train: List[Tuple[List[int], List[int]]] = []
-    sft_val: List[Tuple[List[int], List[int]]] = []
+    train_stream: Optional[np.ndarray] = None
+    val_stream: Optional[np.ndarray] = None
+    sft_train_x: Optional[torch.Tensor] = None
+    sft_train_y: Optional[torch.Tensor] = None
+    sft_val_x: Optional[torch.Tensor] = None
+    sft_val_y: Optional[torch.Tensor] = None
 
     if args.mode == "pretrain":
-        train_stream = load_pretrain_tokens(
-            Path(args.train_jsonl), tokenizer, doc_limit, label="train"
+        train_stream = load_or_build_token_stream(
+            Path(args.train_jsonl), tokenizer, doc_limit, cache_dir, label="train"
         )
         if len(train_stream) < seq_len + 2:
             raise RuntimeError("Not enough training tokens for requested seq_len")
         val_path = Path(args.val_jsonl)
         if args.eval_every > 0 and val_path.exists():
-            val_stream = load_pretrain_tokens(val_path, tokenizer, doc_limit, label="val")
+            val_stream = load_or_build_token_stream(
+                val_path, tokenizer, doc_limit, cache_dir, label="val"
+            )
         print(
             f"[Stage 2/4] Selesai: {len(train_stream):,} train tokens"
-            + (f", {len(val_stream):,} val tokens" if val_stream else "")
+            + (f", {len(val_stream):,} val tokens" if val_stream is not None else "")
             + f" dalam {(time.perf_counter()-t_load):.2f}s",
             flush=True,
         )
@@ -888,6 +1000,11 @@ def main() -> None:
         val_n = min(128, max(1, len(all_pairs) // 10)) if (args.eval_every > 0 and len(all_pairs) >= 10) else 0
         sft_val = all_pairs[:val_n]
         sft_train = all_pairs[val_n:]
+        sft_train_x = torch.tensor([p[0] for p in sft_train], dtype=torch.long)
+        sft_train_y = torch.tensor([p[1] for p in sft_train], dtype=torch.long)
+        if sft_val:
+            sft_val_x = torch.tensor([p[0] for p in sft_val], dtype=torch.long)
+            sft_val_y = torch.tensor([p[1] for p in sft_val], dtype=torch.long)
         print(
             f"[Stage 2/4] Selesai: {len(sft_train):,} SFT train pairs"
             + (f", {len(sft_val):,} val pairs" if sft_val else "")
@@ -895,9 +1012,9 @@ def main() -> None:
             flush=True,
         )
 
-    optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, betas=(0.9, 0.95), weight_decay=0.1)
     warmup = max(1, args.steps // 10)
-    rng = random.Random(args.seed)
+    np_rng = np.random.default_rng(args.seed)
+    arange_seq = np.arange(seq_len + 1, dtype=np.int64)[None, :]
 
     def lr_at(step: int) -> float:
         if step < warmup:
@@ -906,30 +1023,40 @@ def main() -> None:
         return args.lr * (0.1 + 0.9 * 0.5 * (1.0 + math.cos(math.pi * prog)))
 
     def sample_batch(from_val: bool = False) -> Tuple[torch.Tensor, torch.Tensor]:
-        xs, ys = [], []
         if args.mode == "pretrain":
-            stream = val_stream if (from_val and len(val_stream) > seq_len + 1) else train_stream
+            assert train_stream is not None
+            stream = (
+                val_stream
+                if (from_val and val_stream is not None and len(val_stream) > seq_len + 1)
+                else train_stream
+            )
             max_start = len(stream) - seq_len - 1
-            for _ in range(args.batch_size):
-                st = rng.randint(0, max_start)
-                xs.append(stream[st : st + seq_len])
-                ys.append(stream[st + 1 : st + 1 + seq_len])
-        else:
-            pool = sft_val if (from_val and sft_val) else sft_train
-            for _ in range(args.batch_size):
-                x_seq, y_seq = rng.choice(pool)
-                xs.append(x_seq)
-                ys.append(y_seq)
-        return (
-            torch.tensor(xs, dtype=torch.long, device=device),
-            torch.tensor(ys, dtype=torch.long, device=device),
+            ix = np_rng.integers(0, max_start + 1, size=args.batch_size)
+            chunk = np.asarray(stream[ix[:, None] + arange_seq], dtype=np.int64)
+            t = torch.from_numpy(chunk)
+            if device.type == "cuda":
+                t = t.pin_memory().to(device, non_blocking=True)
+            else:
+                t = t.to(device)
+            return t[:, :-1], t[:, 1:]
+
+        assert sft_train_x is not None and sft_train_y is not None
+        x_pool, y_pool = (
+            (sft_val_x, sft_val_y)
+            if (from_val and sft_val_x is not None and sft_val_y is not None)
+            else (sft_train_x, sft_train_y)
         )
+        ix = torch.as_tensor(np_rng.integers(0, x_pool.size(0), size=args.batch_size), dtype=torch.long)
+        xb, yb = x_pool[ix], y_pool[ix]
+        if device.type == "cuda":
+            return xb.pin_memory().to(device, non_blocking=True), yb.pin_memory().to(device, non_blocking=True)
+        return xb.to(device), yb.to(device)
 
     @torch.no_grad()
     def eval_val_loss() -> Optional[float]:
-        has_val = (args.mode == "pretrain" and len(val_stream) > seq_len + 1) or (
-            args.mode == "sft" and len(sft_val) > 0
-        )
+        has_val = (
+            args.mode == "pretrain" and val_stream is not None and len(val_stream) > seq_len + 1
+        ) or (args.mode == "sft" and sft_val_x is not None and sft_val_x.size(0) > 0)
         if not has_val:
             return None
         model.eval()
@@ -942,14 +1069,14 @@ def main() -> None:
                     logits = model(xb)
                     loss = F.cross_entropy(
                         logits.view(-1, int(cfg["vocab_size"])),
-                        yb.view(-1),
+                        yb.reshape(-1),
                         ignore_index=BPE_PAD_ID,
                     )
             else:
                 logits = model(xb)
                 loss = F.cross_entropy(
                     logits.view(-1, int(cfg["vocab_size"])),
-                    yb.view(-1),
+                    yb.reshape(-1),
                     ignore_index=BPE_PAD_ID,
                 )
             tot += float(loss.item())
@@ -965,6 +1092,8 @@ def main() -> None:
         f"(eff_batch={args.batch_size * args.grad_accum}, save_every={args.save_every}, eval_every={args.eval_every})...",
         flush=True,
     )
+    if compiled:
+        print("  [Compile] Step 1 akan melakukan kompilasi Triton (~15-30 detik)...", flush=True)
     for step in range(args.steps):
         lr = lr_at(step)
         for pg in optimizer.param_groups:
@@ -978,20 +1107,22 @@ def main() -> None:
                     logits = model(xb)
                     loss = F.cross_entropy(
                         logits.view(-1, int(cfg["vocab_size"])),
-                        yb.view(-1),
+                        yb.reshape(-1),
                         ignore_index=BPE_PAD_ID,
                     )
             else:
                 logits = model(xb)
                 loss = F.cross_entropy(
                     logits.view(-1, int(cfg["vocab_size"])),
-                    yb.view(-1),
+                    yb.reshape(-1),
                     ignore_index=BPE_PAD_ID,
                 )
-            (loss / args.grad_accum).backward()
+            scaler.scale(loss / args.grad_accum).backward()
             accum_loss += float(loss.item()) / args.grad_accum
-        torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
-        optimizer.step()
+        scaler.unscale_(optimizer)
+        torch.nn.utils.clip_grad_norm_(raw_model.parameters(), 1.0)
+        scaler.step(optimizer)
+        scaler.update()
 
         total_step = resumed_step + step + 1
         do_eval = args.eval_every > 0 and (step + 1) % args.eval_every == 0
@@ -1018,12 +1149,12 @@ def main() -> None:
             )
 
         if do_save:
-            save_allstats_safetensors(out_path, model, total_step, args.seed)
+            save_allstats_safetensors(out_path, raw_model, total_step, args.seed)
             print(f"  [Save] checkpoint berkala step={total_step} -> {out_path}", flush=True)
 
     final_step = resumed_step + args.steps
     print(f"[Stage 4/4] Menyimpan checkpoint akhir step={final_step} -> {out_path}...", flush=True)
-    save_allstats_safetensors(out_path, model, final_step, args.seed)
+    save_allstats_safetensors(out_path, raw_model, final_step, args.seed)
     print(
         f"[Stage 4/4] Tersimpan: {out_path} ({out_path.stat().st_size:,} bytes)",
         flush=True,
@@ -1031,12 +1162,12 @@ def main() -> None:
 
     if args.export_parity_json:
         print("[Stage 4/4] Mengekspor fixture paritas PyTorch...", flush=True)
-        model.eval()
+        raw_model.eval()
         sample_prompt = "Tingkat Pengangguran Terbuka (TPT) adalah persentase"
         sample_ids = tokenizer.encode(sample_prompt, add_bos=True, add_eos=False)[:seq_len]
         with torch.no_grad():
             x_eval = torch.tensor([sample_ids], dtype=torch.long, device=device)
-            logits_fp32 = model.float()(x_eval)[0, -1, :].detach().cpu().tolist()
+            logits_fp32 = raw_model.float()(x_eval)[0, -1, :].detach().cpu().tolist()
         parity_payload = {
             "prompt": sample_prompt,
             "input_ids": sample_ids,
