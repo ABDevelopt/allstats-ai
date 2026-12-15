@@ -2,9 +2,13 @@ use crate::attention::causal_mask;
 use crate::block::TransformerBlock;
 use crate::config::TransformerConfig;
 use allstats_autograd::{no_grad, precompute_rope_freqs, Var};
-use allstats_nn::{cross_entropy_loss, Checkpoint, Embedding, Linear, Module, RMSNorm};
-use allstats_tensor::{SeededRng, Tensor, TensorError};
+use allstats_nn::{
+    cross_entropy_loss, load_safetensors, save_safetensors, Checkpoint, Embedding, Linear, Module,
+    RMSNorm,
+};
+use allstats_tensor::{JsonValue, SeededRng, Tensor, TensorError};
 use allstats_tokenizer::{BpeTokenizer, Tokenizer};
+use std::collections::BTreeMap;
 use std::path::Path;
 
 /// Causal Transformer Decoder for next-token prediction and autoregressive generation.
@@ -177,6 +181,54 @@ impl TransformerDecoder {
         let model = Self::new(config, &mut dummy_rng)?;
         ckpt.load_into(&model)?;
         Ok((model, ckpt))
+    }
+
+    pub fn save_safetensors<P: AsRef<Path>>(
+        &self,
+        path: P,
+        step: usize,
+        seed: u64,
+    ) -> Result<(), String> {
+        let mut tensors = BTreeMap::new();
+        for (name, var) in self.named_parameters() {
+            tensors.insert(name, var.data());
+        }
+        let mut meta = BTreeMap::new();
+        meta.insert("format".to_string(), "allstats_safetensors_v1".to_string());
+        meta.insert(
+            "allstats_config".to_string(),
+            self.config.to_json().to_string_compact(),
+        );
+        meta.insert("step".to_string(), step.to_string());
+        meta.insert("seed".to_string(), seed.to_string());
+        save_safetensors(path, &tensors, &meta)
+    }
+
+    pub fn load_safetensors<P: AsRef<Path>>(
+        path: P,
+    ) -> Result<(Self, BTreeMap<String, String>), String> {
+        let (tensors, meta) = load_safetensors(path)?;
+        let cfg_str = meta
+            .get("allstats_config")
+            .ok_or_else(|| "safetensors missing '__metadata__.allstats_config'".to_string())?;
+        let cfg_json = JsonValue::parse(cfg_str)?;
+        let config = TransformerConfig::from_json(&cfg_json)?;
+        let mut dummy_rng = SeededRng::seed_from_u64(0);
+        let model = Self::new(config, &mut dummy_rng)?;
+        for (name, var) in model.named_parameters() {
+            let Some(saved) = tensors.get(&name) else {
+                return Err(format!("safetensors missing parameter '{name}'"));
+            };
+            let expected = var.shape();
+            if saved.shape != expected {
+                return Err(format!(
+                    "shape mismatch for '{name}': expected {expected:?}, got {:?}",
+                    saved.shape
+                ));
+            }
+            var.set_data(saved.clone());
+        }
+        Ok((model, meta))
     }
 }
 

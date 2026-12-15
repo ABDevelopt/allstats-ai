@@ -201,4 +201,27 @@ mod tests {
         );
         let _ = std::fs::remove_file(ckpt_path);
     }
+
+    #[test]
+    fn test_decoder_safetensors_exact_parity() {
+        let mut rng = SeededRng::seed_from_u64(101);
+        let dec = TransformerDecoder::new(tiny_cfg(), &mut rng).unwrap();
+        let st_path = std::env::temp_dir().join("allstats_test_decoder.safetensors");
+        dec.save_safetensors(&st_path, 42, 101).unwrap();
+
+        let (reloaded, meta) = TransformerDecoder::load_safetensors(&st_path).unwrap();
+        assert_eq!(meta.get("step").map(String::as_str), Some("42"));
+
+        let inputs = vec![vec![1usize, 5, 9, 14, 2]];
+        let l1 = no_grad(|| dec.forward_logits(&inputs).unwrap().data());
+        let l2 = no_grad(|| reloaded.forward_logits(&inputs).unwrap().data());
+        let max_diff = l1
+            .data
+            .iter()
+            .zip(l2.data.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0_f32, f32::max);
+        assert!(max_diff < 1e-6, "safetensors reload logit diff={max_diff}");
+        let _ = std::fs::remove_file(st_path);
+    }
 }

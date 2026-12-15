@@ -134,52 +134,17 @@ impl<'a> CachedDecoder<'a> {
 
             let layer_cache = &mut cache.layers[layer_idx];
             layer_cache.append_step(&k, &v, t_new);
-            let total_len = layer_cache.seq_len;
 
-            // Causal attention against `0..total_len`
-            let mut attn_out = vec![0.0_f32; t_new * d_model];
-            let mut scores = vec![0.0_f32; total_len];
-            for t in 0..t_new {
-                let abs_pos = start_pos + t;
-                for head in 0..n_heads {
-                    let q_off = (t * n_heads + head) * head_dim;
-                    let q_vec = &q[q_off..q_off + head_dim];
-
-                    let valid_k = abs_pos + 1;
-                    let mut max_s = f32::NEG_INFINITY;
-                    for (kp, score_slot) in scores.iter_mut().take(valid_k).enumerate() {
-                        let k_off = (kp * n_heads + head) * head_dim;
-                        let k_vec = &layer_cache.k[k_off..k_off + head_dim];
-                        let mut dot = 0.0_f32;
-                        for j in 0..head_dim {
-                            dot += q_vec[j] * k_vec[j];
-                        }
-                        let s = dot * scale;
-                        *score_slot = s;
-                        if s > max_s {
-                            max_s = s;
-                        }
-                    }
-
-                    let mut sum_exp = 0.0_f32;
-                    for slot in scores.iter_mut().take(valid_k) {
-                        let e = (*slot - max_s).exp();
-                        *slot = e;
-                        sum_exp += e;
-                    }
-                    let inv_sum = 1.0_f32 / sum_exp.max(1e-12);
-
-                    let out_off = t * d_model + head * head_dim;
-                    for (kp, &w_raw) in scores.iter().take(valid_k).enumerate() {
-                        let w = w_raw * inv_sum;
-                        let v_off = (kp * n_heads + head) * head_dim;
-                        let v_vec = &layer_cache.v[v_off..v_off + head_dim];
-                        for j in 0..head_dim {
-                            attn_out[out_off + j] += w * v_vec[j];
-                        }
-                    }
-                }
-            }
+            let attn_out = causal_attention_cached(
+                &q,
+                layer_cache,
+                t_new,
+                start_pos,
+                d_model,
+                n_heads,
+                head_dim,
+                scale,
+            );
 
             let proj = linear_2d(&attn_out, t_new, &block.attn.wo);
             for (hi, pi) in h.iter_mut().zip(proj.iter()) {
@@ -245,7 +210,7 @@ impl<'a> CachedDecoder<'a> {
     }
 }
 
-fn sample_next_token(
+pub(crate) fn sample_next_token(
     logits: &mut [f32],
     temperature: f32,
     top_k: Option<usize>,
@@ -281,23 +246,102 @@ fn sample_next_token(
     Ok(rng.sample_categorical(&probs))
 }
 
-fn rms_norm_2d(x: &[f32], rows: usize, norm: &RMSNorm) -> Vec<f32> {
-    let d = norm.normalized_dim;
-    let gamma = norm.gamma.data().data;
-    let mut out = vec![0.0_f32; rows * d];
+pub(crate) fn rms_norm_rows(
+    x: &[f32],
+    rows: usize,
+    dim: usize,
+    gamma: &[f32],
+    eps: f32,
+) -> Vec<f32> {
+    let mut out = vec![0.0_f32; rows * dim];
     for r in 0..rows {
-        let row = &x[r * d..(r + 1) * d];
+        let row = &x[r * dim..(r + 1) * dim];
         let mut sq = 0.0_f32;
         for &v in row {
             sq += v * v;
         }
-        let inv_rms = 1.0_f32 / ((sq / (d as f32)) + norm.eps).sqrt();
-        let dst = &mut out[r * d..(r + 1) * d];
-        for j in 0..d {
+        let inv_rms = 1.0_f32 / ((sq / (dim as f32)) + eps).sqrt();
+        let dst = &mut out[r * dim..(r + 1) * dim];
+        for j in 0..dim {
             dst[j] = row[j] * inv_rms * gamma[j];
         }
     }
     out
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn causal_attention_cached(
+    q: &[f32],
+    layer_cache: &LayerKvCache,
+    t_new: usize,
+    start_pos: usize,
+    d_model: usize,
+    n_heads: usize,
+    head_dim: usize,
+    scale: f32,
+) -> Vec<f32> {
+    let total_len = layer_cache.seq_len;
+    let mut attn_out = vec![0.0_f32; t_new * d_model];
+    let mut scores = vec![0.0_f32; total_len];
+    for t in 0..t_new {
+        let abs_pos = start_pos + t;
+        for head in 0..n_heads {
+            let q_off = (t * n_heads + head) * head_dim;
+            let q_vec = &q[q_off..q_off + head_dim];
+
+            let valid_k = abs_pos + 1;
+            let mut max_s = f32::NEG_INFINITY;
+            for (kp, score_slot) in scores.iter_mut().take(valid_k).enumerate() {
+                let k_off = (kp * n_heads + head) * head_dim;
+                let k_vec = &layer_cache.k[k_off..k_off + head_dim];
+                let mut dot = 0.0_f32;
+                for j in 0..head_dim {
+                    dot += q_vec[j] * k_vec[j];
+                }
+                let s = dot * scale;
+                *score_slot = s;
+                if s > max_s {
+                    max_s = s;
+                }
+            }
+
+            let mut sum_exp = 0.0_f32;
+            for slot in scores.iter_mut().take(valid_k) {
+                let e = (*slot - max_s).exp();
+                *slot = e;
+                sum_exp += e;
+            }
+            let inv_sum = 1.0_f32 / sum_exp.max(1e-12);
+
+            let out_off = t * d_model + head * head_dim;
+            for (kp, &w_raw) in scores.iter().take(valid_k).enumerate() {
+                let w = w_raw * inv_sum;
+                let v_off = (kp * n_heads + head) * head_dim;
+                let v_vec = &layer_cache.v[v_off..v_off + head_dim];
+                for j in 0..head_dim {
+                    attn_out[out_off + j] += w * v_vec[j];
+                }
+            }
+        }
+    }
+    attn_out
+}
+
+pub(crate) fn silu_mul_into(g: &mut [f32], u: &[f32]) {
+    for (gi, &ui) in g.iter_mut().zip(u.iter()) {
+        let sig = if *gi >= 0.0 {
+            1.0 / (1.0 + (-*gi).exp())
+        } else {
+            let e = gi.exp();
+            e / (1.0 + e)
+        };
+        *gi = (*gi * sig) * ui;
+    }
+}
+
+fn rms_norm_2d(x: &[f32], rows: usize, norm: &RMSNorm) -> Vec<f32> {
+    let gamma = norm.gamma.data().data;
+    rms_norm_rows(x, rows, norm.normalized_dim, &gamma, norm.eps)
 }
 
 fn linear_2d(x: &[f32], rows: usize, layer: &Linear) -> Vec<f32> {
@@ -328,20 +372,12 @@ fn linear_2d(x: &[f32], rows: usize, layer: &Linear) -> Vec<f32> {
 fn swiglu_2d(x: &[f32], rows: usize, ffn: &SwiGluFfn) -> Vec<f32> {
     let mut g = linear_2d(x, rows, &ffn.w_gate);
     let u = linear_2d(x, rows, &ffn.w_up);
-    for (gi, &ui) in g.iter_mut().zip(u.iter()) {
-        let sig = if *gi >= 0.0 {
-            1.0 / (1.0 + (-*gi).exp())
-        } else {
-            let e = gi.exp();
-            e / (1.0 + e)
-        };
-        *gi = (*gi * sig) * ui;
-    }
+    silu_mul_into(&mut g, &u);
     linear_2d(&g, rows, &ffn.w_down)
 }
 
 #[allow(clippy::too_many_arguments)]
-fn apply_rope_2d(
+pub(crate) fn apply_rope_2d(
     buf: &mut [f32],
     t_new: usize,
     n_heads: usize,

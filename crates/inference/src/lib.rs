@@ -1,10 +1,12 @@
 pub mod kv_cache;
 pub mod quant;
+pub mod quant_decoder;
 pub mod registry;
 pub mod server;
 
 pub use kv_cache::{CachedDecoder, KvCache, LayerKvCache};
 pub use quant::{quantization_error, QuantizedLinear, QuantizedMatrixInt8};
+pub use quant_decoder::{QuantizedBlock, QuantizedDecoder};
 pub use registry::{ModelEntry, ModelRegistry};
 pub use server::{serve_listener, HttpResponse, InferenceService, ServerConfig};
 
@@ -280,5 +282,83 @@ mod tests {
 
         shutdown.store(true, Ordering::Relaxed);
         let _ = handle.join();
+    }
+
+    #[test]
+    fn test_quantized_decoder_send_sync_and_parity() {
+        fn assert_send_sync<T: Send + Sync>() {}
+        assert_send_sync::<QuantizedDecoder>();
+
+        let mut rng = SeededRng::seed_from_u64(55);
+        let cfg = TransformerConfig {
+            vocab_size: 40,
+            d_model: 32,
+            n_layers: 2,
+            n_heads: 4,
+            ffn_dim: 64,
+            max_seq_len: 32,
+            rope_base: 10_000.0,
+            rms_eps: 1e-5,
+        };
+        let dec = TransformerDecoder::new(cfg, &mut rng).unwrap();
+        let st_path = std::env::temp_dir().join("allstats_test_quant_dec.safetensors");
+        dec.save_safetensors(&st_path, 5, 55).unwrap();
+
+        let qdec = QuantizedDecoder::load_safetensors(&st_path).unwrap();
+        assert!(
+            qdec.memory_bytes() * 2 < qdec.f32_equivalent_bytes(),
+            "expected >2x compression: int8={} vs f32={}",
+            qdec.memory_bytes(),
+            qdec.f32_equivalent_bytes()
+        );
+
+        let ids = [1usize, 4, 9, 17, 25];
+        let mut cache_fp = KvCache::for_decoder(&dec);
+        let fp_logits = CachedDecoder::new(&dec)
+            .forward_step(&ids, &mut cache_fp)
+            .unwrap();
+
+        let mut cache_q = qdec.new_cache();
+        let q_logits = qdec.forward_step(&ids, &mut cache_q).unwrap();
+
+        let (_mse, _max_abs, cos) = quantization_error(&fp_logits, &q_logits);
+        assert!(cos > 0.995, "INT8 decoder cosine similarity too low: {cos}");
+
+        let _ = std::fs::remove_file(st_path);
+    }
+
+    #[test]
+    fn test_quantized_decoder_chat_reply_and_stop_marker() {
+        use allstats_llm::{ChatMessage, ChatRole};
+
+        let mut rng = SeededRng::seed_from_u64(88);
+        let tok = BpeTokenizer::train(
+            &["<|system|>\nHalo\n<|end|>\n<|user|>\nSiapa kamu?\n<|end|>\n<|assistant|>\nSaya Allstats AI.\n<|end|>\n"],
+            300,
+            1,
+        );
+        let cfg = TransformerConfig {
+            vocab_size: tok.vocab_size(),
+            d_model: 32,
+            n_layers: 2,
+            n_heads: 4,
+            ffn_dim: 64,
+            max_seq_len: 128,
+            rope_base: 10_000.0,
+            rms_eps: 1e-5,
+        };
+        let dec = TransformerDecoder::new(cfg, &mut rng).unwrap();
+        let qdec = QuantizedDecoder::from_decoder(&dec).unwrap();
+
+        let history = vec![
+            ChatMessage::new(ChatRole::System, "Halo"),
+            ChatMessage::new(ChatRole::User, "Siapa kamu?"),
+        ];
+        let reply = qdec
+            .generate_chat_reply(&tok, &history, 16, 0.7, Some(20), &mut rng)
+            .unwrap();
+        assert!(!reply.contains("<|end|>"));
+        assert!(!reply.contains("<|user|>"));
+        assert!(!reply.contains("<|system|>"));
     }
 }

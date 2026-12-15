@@ -59,19 +59,17 @@ impl QuantizedMatrixInt8 {
         Tensor::new(out, vec![self.rows, self.cols]).expect("dequantize shape")
     }
 
-    /// Computes `lhs [M, rows] @ self [rows, cols] -> [M, cols]` directly from INT8 weights.
-    pub fn matmul_f32_lhs(&self, lhs: &Tensor) -> Result<Tensor, TensorError> {
-        if lhs.ndim() != 2 || lhs.shape[1] != self.rows {
+    /// Computes `a [M, rows] @ self [rows, cols] -> Vec<f32> [M * cols]` directly from INT8 weights.
+    pub fn matmul_rows(&self, a: &[f32], m: usize) -> Result<Vec<f32>, TensorError> {
+        if a.len() != m * self.rows {
             return Err(TensorError::MatmulIncompatible {
-                lhs: lhs.shape.clone(),
+                lhs: vec![m, a.len() / m.max(1)],
                 rhs: vec![self.rows, self.cols],
             });
         }
-        let m = lhs.shape[0];
         let mut out = vec![0.0_f32; m * self.cols];
-
         for i in 0..m {
-            let a_row = &lhs.data[i * self.rows..(i + 1) * self.rows];
+            let a_row = &a[i * self.rows..(i + 1) * self.rows];
             let c_row = &mut out[i * self.cols..(i + 1) * self.cols];
             for (k, &aik) in a_row.iter().enumerate() {
                 let w_row = &self.data[k * self.cols..(k + 1) * self.cols];
@@ -83,7 +81,19 @@ impl QuantizedMatrixInt8 {
                 c_row[j] *= self.scales[j];
             }
         }
-        Tensor::new(out, vec![m, self.cols])
+        Ok(out)
+    }
+
+    /// Computes `lhs [M, rows] @ self [rows, cols] -> [M, cols]` directly from INT8 weights.
+    pub fn matmul_f32_lhs(&self, lhs: &Tensor) -> Result<Tensor, TensorError> {
+        if lhs.ndim() != 2 || lhs.shape[1] != self.rows {
+            return Err(TensorError::MatmulIncompatible {
+                lhs: lhs.shape.clone(),
+                rhs: vec![self.rows, self.cols],
+            });
+        }
+        let out = self.matmul_rows(&lhs.data, lhs.shape[0])?;
+        Tensor::new(out, vec![lhs.shape[0], self.cols])
     }
 
     pub fn byte_size(&self) -> usize {
