@@ -1,0 +1,16 @@
+/target
+Cargo.lock
+checkpoints/
+*.safetensors
+*.bin
+*.pt
+data/raw/
+data/microdata/
+sessions/
+.env
+*.sqlite
+*.db
+*.csv
+*.xlsx
+__pycache__/
+*.pyc

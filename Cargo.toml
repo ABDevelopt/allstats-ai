@@ -1,0 +1,40 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/tensor",
+    "crates/autograd",
+    "crates/nn",
+    "crates/optim",
+    "crates/tokenizer",
+    "crates/embedding",
+    "crates/llm",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+
+[workspace.dependencies]
+allstats-tensor = { path = "crates/tensor" }
+allstats-autograd = { path = "crates/autograd" }
+allstats-nn = { path = "crates/nn" }
+allstats-optim = { path = "crates/optim" }
+allstats-tokenizer = { path = "crates/tokenizer" }
+allstats-embedding = { path = "crates/embedding" }
+allstats-llm = { path = "crates/llm" }
+
+[package]
+name = "allstats-ai"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+allstats-tensor.workspace = true
+allstats-autograd.workspace = true
+allstats-nn.workspace = true
+allstats-optim.workspace = true
+allstats-tokenizer.workspace = true
+allstats-embedding.workspace = true
+allstats-llm.workspace = true
