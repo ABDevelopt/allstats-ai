@@ -8,6 +8,7 @@ members = [
     "crates/tokenizer",
     "crates/embedding",
     "crates/llm",
+    "crates/datasets",
 ]
 
 [workspace.package]
@@ -23,6 +24,7 @@ allstats-optim = { path = "crates/optim" }
 allstats-tokenizer = { path = "crates/tokenizer" }
 allstats-embedding = { path = "crates/embedding" }
 allstats-llm = { path = "crates/llm" }
+allstats-datasets = { path = "crates/datasets" }
 
 [package]
 name = "allstats-ai"
@@ -38,3 +40,4 @@ allstats-optim.workspace = true
 allstats-tokenizer.workspace = true
 allstats-embedding.workspace = true
 allstats-llm.workspace = true
+allstats-datasets.workspace = true
