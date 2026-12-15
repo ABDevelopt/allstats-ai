@@ -43,6 +43,25 @@ BPE_EOS_ID = 3
 BPE_BYTE_OFFSET = 4
 BPE_BASE_VOCAB = 260
 
+
+def fmt_bar(done: int, total: int, width: int = 20) -> str:
+    if total <= 0:
+        return "[" + "#" * width + "]"
+    frac = max(0.0, min(1.0, done / float(total)))
+    filled = int(round(frac * width))
+    return "[" + "#" * filled + "-" * (width - filled) + "]"
+
+
+def count_jsonl_lines(path: Path, limit: int = 0) -> int:
+    count = 0
+    with path.open("r", encoding="utf-8") as f:
+        for line in f:
+            if line.strip():
+                count += 1
+                if limit > 0 and count >= limit:
+                    break
+    return count
+
 LLM_PRESETS: Dict[str, Dict[str, float | int]] = {
     "micro": {
         "vocab_size": 1024,
@@ -152,38 +171,40 @@ def train_bpe_to_json(
     target = max(target_vocab_size, BPE_BASE_VOCAB)
     min_freq_eff = max(1, min_freq)
     max_merges = target - BPE_BASE_VOCAB
+    total_docs = count_jsonl_lines(jsonl_path, max_docs)
     print(
-        f"[BPE 0/3] Mulai training BPE (target_vocab={target:,}, max_merges={max_merges:,}, "
-        f"min_freq={min_freq_eff}, max_docs={max_docs if max_docs > 0 else 'all'})...",
+        f"[BPE 0/3] Mulai training BPE (docs={total_docs:,}, target_vocab={target:,}, "
+        f"max_merges={max_merges:,}, min_freq={min_freq_eff})...",
         flush=True,
     )
 
     piece_counts: Counter[str] = Counter()
     docs_seen = 0
+    log_docs_every = max(1, min(1000, total_docs // 10)) if total_docs > 0 else 1000
+    t_pre = time.perf_counter()
     with jsonl_path.open("r", encoding="utf-8") as f:
-        for idx, line in enumerate(f):
-            if max_docs > 0 and idx >= max_docs:
+        for line in f:
+            if max_docs > 0 and docs_seen >= max_docs:
                 break
             line = line.strip()
             if not line:
                 continue
             rec = json.loads(line)
             text = rec.get("text", "")
+            docs_seen += 1
             if text:
                 piece_counts.update(pre_tokenize(text))
-                docs_seen += 1
-                if docs_seen % 2000 == 0:
-                    print(
-                        f"  [BPE 1/3] pre-tokenized {docs_seen:,} docs | "
-                        f"unique_pieces={len(piece_counts):,} | {time.perf_counter() - t0:.1f}s",
-                        flush=True,
-                    )
-
-    print(
-        f"  [BPE 1/3] selesai: {docs_seen:,} docs | {len(piece_counts):,} unique pieces | "
-        f"{time.perf_counter() - t0:.1f}s",
-        flush=True,
-    )
+            if docs_seen == 1 or docs_seen % log_docs_every == 0 or docs_seen == total_docs:
+                dt = max(time.perf_counter() - t_pre, 1e-6)
+                rate = docs_seen / dt
+                eta = max(0.0, (total_docs - docs_seen) / max(rate, 1e-6))
+                pct = (100.0 * docs_seen) / max(1, total_docs)
+                print(
+                    f"  [BPE 1/3] {fmt_bar(docs_seen, total_docs)} {pct:5.1f}% "
+                    f"({docs_seen:,}/{total_docs:,} docs) | pieces={len(piece_counts):,} | "
+                    f"{rate:.0f} docs/s | ETA {eta:.1f}s",
+                    flush=True,
+                )
 
     pieces_ids: List[List[int]] = []
     pieces_freq: List[int] = []
@@ -195,19 +216,28 @@ def train_bpe_to_json(
 
     pair_counts: Counter[Tuple[int, int]] = Counter()
     pair_to_pieces: Dict[Tuple[int, int], Set[int]] = defaultdict(set)
+    total_pieces = len(pieces_ids)
+    idx_log_every = max(1, total_pieces // 4)
     for pidx, (ids, freq) in enumerate(zip(pieces_ids, pieces_freq)):
         for k in range(len(ids) - 1):
             pair = (ids[k], ids[k + 1])
             pair_counts[pair] += freq
             pair_to_pieces[pair].add(pidx)
+        done_p = pidx + 1
+        if done_p % idx_log_every == 0 or done_p == total_pieces:
+            pct_p = (100.0 * done_p) / max(1, total_pieces)
+            print(
+                f"  [BPE 2/3] {fmt_bar(done_p, total_pieces)} {pct_p:5.1f}% "
+                f"({done_p:,}/{total_pieces:,} pieces) -> {len(pair_counts):,} pairs",
+                flush=True,
+            )
 
     heap: List[Tuple[int, int, int]] = [
         (-cnt, p[0], p[1]) for p, cnt in pair_counts.items() if cnt >= min_freq_eff
     ]
     heapq.heapify(heap)
     print(
-        f"  [BPE 2/3] indexed {len(pieces_ids):,} multi-byte pieces -> {len(pair_counts):,} "
-        f"pairs ({len(heap):,} aktif >= min_freq) dalam {time.perf_counter() - t0:.1f}s",
+        f"  [BPE 2/3] heap siap: {len(heap):,} pair aktif >= min_freq ({time.perf_counter() - t0:.1f}s)",
         flush=True,
     )
 
@@ -283,8 +313,9 @@ def train_bpe_to_json(
             eta = (max_merges - m_done) / max(rate, 1e-6)
             pct = (100.0 * m_done) / max(1, max_merges)
             print(
-                f"  [BPE 3/3] merges {m_done:,}/{max_merges:,} ({pct:5.1f}%) | "
-                f"top_freq={best_count:,} | {rate:.0f} merges/s | ETA {eta:.1f}s",
+                f"  [BPE 3/3] {fmt_bar(m_done, max_merges)} {pct:5.1f}% "
+                f"({m_done:,}/{max_merges:,}) | top_freq={best_count:,} | "
+                f"{rate:.0f} merges/s | ETA {eta:.1f}s",
                 flush=True,
             )
 
@@ -317,6 +348,7 @@ class AllstatsBpeTokenizer:
             a, b = int(pair[0]), int(pair[1])
             self.vocab_bytes.append(self.vocab_bytes[a] + self.vocab_bytes[b])
             self.merge_ranks[(a, b)] = rank
+        self._piece_cache: Dict[str, List[int]] = {}
 
     @property
     def vocab_size(self) -> int:
@@ -325,6 +357,10 @@ class AllstatsBpeTokenizer:
     def encode(self, text: str, add_bos: bool = False, add_eos: bool = False) -> List[int]:
         out: List[int] = [BPE_BOS_ID] if add_bos else []
         for piece in pre_tokenize(text):
+            cached = self._piece_cache.get(piece)
+            if cached is not None:
+                out.extend(cached)
+                continue
             ids = [BPE_BYTE_OFFSET + b for b in piece.encode("utf-8")]
             while len(ids) >= 2:
                 best_rank = None
@@ -348,6 +384,7 @@ class AllstatsBpeTokenizer:
                         merged.append(ids[idx])
                         idx += 1
                 ids = merged
+            self._piece_cache[piece] = ids
             out.extend(ids)
         if add_eos:
             out.append(BPE_EOS_ID)
@@ -614,17 +651,35 @@ def load_allstats_safetensors_into(
     return {str(k): str(v) for k, v in meta.items()}
 
 
-def load_pretrain_tokens(jsonl_path: Path, tokenizer: AllstatsBpeTokenizer, limit: int) -> List[int]:
+def load_pretrain_tokens(
+    jsonl_path: Path, tokenizer: AllstatsBpeTokenizer, limit: int, label: str = "train"
+) -> List[int]:
+    total_docs = count_jsonl_lines(jsonl_path, limit)
+    log_every = max(1, min(1000, total_docs // 10)) if total_docs > 0 else 1000
+    t0 = time.perf_counter()
     tokens: List[int] = []
+    seen = 0
     with jsonl_path.open("r", encoding="utf-8") as f:
-        for i, line in enumerate(f):
-            if limit > 0 and i >= limit:
+        for line in f:
+            if limit > 0 and seen >= limit:
                 break
             line = line.strip()
             if not line:
                 continue
             rec = json.loads(line)
             tokens.extend(tokenizer.encode(rec["text"], add_bos=True, add_eos=True))
+            seen += 1
+            if seen == 1 or seen % log_every == 0 or seen == total_docs:
+                dt = max(time.perf_counter() - t0, 1e-6)
+                rate = seen / dt
+                eta = max(0.0, (total_docs - seen) / max(rate, 1e-6))
+                pct = (100.0 * seen) / max(1, total_docs)
+                print(
+                    f"  [Tokenize {label}] {fmt_bar(seen, total_docs)} {pct:5.1f}% "
+                    f"({seen:,}/{total_docs:,} docs) | {len(tokens):,} tokens | "
+                    f"{rate:.0f} docs/s | ETA {eta:.1f}s",
+                    flush=True,
+                )
     return tokens
 
 
@@ -672,41 +727,63 @@ def _encode_chat_messages(
 
 
 def build_sft_pairs(
-    jsonl_path: Path, tokenizer: AllstatsBpeTokenizer, seq_len: int, limit: int
+    jsonl_path: Path,
+    tokenizer: AllstatsBpeTokenizer,
+    seq_len: int,
+    limit: int,
+    label: str = "SFT",
 ) -> List[Tuple[List[int], List[int]]]:
+    total_docs = count_jsonl_lines(jsonl_path, limit)
+    log_every = max(1, min(1000, total_docs // 10)) if total_docs > 0 else 1000
+    t0 = time.perf_counter()
     pairs: List[Tuple[List[int], List[int]]] = []
+    seen = 0
     with jsonl_path.open("r", encoding="utf-8") as f:
-        for i, line in enumerate(f):
-            if limit > 0 and i >= limit:
+        for line in f:
+            if limit > 0 and seen >= limit:
                 break
             line = line.strip()
             if not line:
                 continue
+            seen += 1
             rec = json.loads(line)
             if isinstance(rec.get("messages"), list):
                 encoded = _encode_chat_messages(rec["messages"], tokenizer, seq_len)
                 if encoded is not None:
                     pairs.append(encoded)
-                continue
+            else:
+                topic = (
+                    rec.get("indicator") or rec.get("scheme") or rec.get("topic") or "statistik"
+                )
+                msgs = [
+                    {
+                        "role": "system",
+                        "content": "Anda adalah Allstats AI, asisten statistik resmi Indonesia.",
+                    },
+                    {
+                        "role": "user",
+                        "content": f"Jelaskan definisi atau keterangan mengenai {topic}.",
+                    },
+                    {
+                        "role": "assistant",
+                        "content": f"{rec['text'].strip()} [{rec['document_id']}]",
+                    },
+                ]
+                encoded = _encode_chat_messages(msgs, tokenizer, seq_len)
+                if encoded is not None:
+                    pairs.append(encoded)
 
-            topic = rec.get("indicator") or rec.get("scheme") or rec.get("topic") or "statistik"
-            msgs = [
-                {
-                    "role": "system",
-                    "content": "Anda adalah Allstats AI, asisten statistik resmi Indonesia.",
-                },
-                {
-                    "role": "user",
-                    "content": f"Jelaskan definisi atau keterangan mengenai {topic}.",
-                },
-                {
-                    "role": "assistant",
-                    "content": f"{rec['text'].strip()} [{rec['document_id']}]",
-                },
-            ]
-            encoded = _encode_chat_messages(msgs, tokenizer, seq_len)
-            if encoded is not None:
-                pairs.append(encoded)
+            if seen == 1 or seen % log_every == 0 or seen == total_docs:
+                dt = max(time.perf_counter() - t0, 1e-6)
+                rate = seen / dt
+                eta = max(0.0, (total_docs - seen) / max(rate, 1e-6))
+                pct = (100.0 * seen) / max(1, total_docs)
+                print(
+                    f"  [Encode {label}] {fmt_bar(seen, total_docs)} {pct:5.1f}% "
+                    f"({seen:,}/{total_docs:,} rows) | valid={len(pairs):,} | "
+                    f"{rate:.0f} rows/s | ETA {eta:.1f}s",
+                    flush=True,
+                )
     return pairs
 
 
@@ -773,11 +850,13 @@ def main() -> None:
     n_params = sum(p.numel() for p in model.parameters())
     print(
         f"=== Allstats GPU Scaling Trainer ===\n"
-        f"family={args.family} | mode={args.mode} | device={device} (amp={use_amp}) | "
-        f"params={n_params:,} | vocab={cfg['vocab_size']} | seq_len={seq_len}"
+        f"[Stage 1/4] Model siap: family={args.family} | mode={args.mode} | device={device} (amp={use_amp}) | "
+        f"params={n_params:,} | vocab={cfg['vocab_size']} | seq_len={seq_len}",
+        flush=True,
     )
 
     doc_limit = args.max_docs if args.max_docs > 0 else (500 if args.steps <= 25 else 0)
+    print(f"[Stage 2/4] Memuat & mentokenisasi dataset ({args.mode})...", flush=True)
     t_load = time.perf_counter()
     train_stream: List[int] = []
     val_stream: List[int] = []
@@ -785,20 +864,23 @@ def main() -> None:
     sft_val: List[Tuple[List[int], List[int]]] = []
 
     if args.mode == "pretrain":
-        train_stream = load_pretrain_tokens(Path(args.train_jsonl), tokenizer, doc_limit)
+        train_stream = load_pretrain_tokens(
+            Path(args.train_jsonl), tokenizer, doc_limit, label="train"
+        )
         if len(train_stream) < seq_len + 2:
             raise RuntimeError("Not enough training tokens for requested seq_len")
         val_path = Path(args.val_jsonl)
         if args.eval_every > 0 and val_path.exists():
-            val_stream = load_pretrain_tokens(val_path, tokenizer, doc_limit)
+            val_stream = load_pretrain_tokens(val_path, tokenizer, doc_limit, label="val")
         print(
-            f"Loaded {len(train_stream):,} train tokens"
+            f"[Stage 2/4] Selesai: {len(train_stream):,} train tokens"
             + (f", {len(val_stream):,} val tokens" if val_stream else "")
-            + f" in {(time.perf_counter()-t_load)*1000:.1f} ms"
+            + f" dalam {(time.perf_counter()-t_load):.2f}s",
+            flush=True,
         )
     else:
         sft_src = Path(args.sft_jsonl) if args.sft_jsonl else Path(args.train_jsonl)
-        all_pairs = build_sft_pairs(sft_src, tokenizer, seq_len, doc_limit)
+        all_pairs = build_sft_pairs(sft_src, tokenizer, seq_len, doc_limit, label="SFT")
         if len(all_pairs) < 2:
             raise RuntimeError("Not enough SFT pairs loaded")
         rng_split = random.Random(args.seed)
@@ -807,9 +889,10 @@ def main() -> None:
         sft_val = all_pairs[:val_n]
         sft_train = all_pairs[val_n:]
         print(
-            f"Loaded {len(sft_train):,} SFT train pairs"
+            f"[Stage 2/4] Selesai: {len(sft_train):,} SFT train pairs"
             + (f", {len(sft_val):,} val pairs" if sft_val else "")
-            + f" in {(time.perf_counter()-t_load)*1000:.1f} ms"
+            + f" dalam {(time.perf_counter()-t_load):.2f}s",
+            flush=True,
         )
 
     optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, betas=(0.9, 0.95), weight_decay=0.1)
@@ -876,7 +959,12 @@ def main() -> None:
     out_path = Path(args.output)
     model.train()
     t0 = time.perf_counter()
-    log_every = max(1, args.steps // 10)
+    log_every = max(1, min(50, args.steps // 20))
+    print(
+        f"[Stage 3/4] Memulai training {args.steps:,} steps "
+        f"(eff_batch={args.batch_size * args.grad_accum}, save_every={args.save_every}, eval_every={args.eval_every})...",
+        flush=True,
+    )
     for step in range(args.steps):
         lr = lr_at(step)
         for pg in optimizer.param_groups:
@@ -910,31 +998,39 @@ def main() -> None:
         do_save = args.save_every > 0 and (step + 1) % args.save_every == 0 and (step + 1) < args.steps
         val_str = ""
         if do_eval:
+            print(f"  [Eval] menghitung val_loss ({args.eval_batches} batch)...", flush=True)
             vl = eval_val_loss()
             if vl is not None:
                 val_str = f" | val_loss={vl:.4f}"
 
         if step == 0 or (step + 1) % log_every == 0 or step + 1 == args.steps or do_eval:
             elapsed = max(time.perf_counter() - t0, 1e-6)
-            toks_s = ((step + 1) * args.batch_size * args.grad_accum * seq_len) / elapsed
+            done_steps = step + 1
+            toks_s = (done_steps * args.batch_size * args.grad_accum * seq_len) / elapsed
+            steps_s = done_steps / elapsed
+            eta = max(0.0, (args.steps - done_steps) / max(steps_s, 1e-6))
+            pct = (100.0 * done_steps) / max(1, args.steps)
             print(
-                f"  step {step+1:4d}/{args.steps} (total={total_step}) | lr={lr:.6f} | "
-                f"loss={accum_loss:.4f}{val_str} | {toks_s:.0f} tok/s",
+                f"  [Train] {fmt_bar(done_steps, args.steps)} {pct:5.1f}% "
+                f"({done_steps:,}/{args.steps:,}, total={total_step:,}) | "
+                f"lr={lr:.6f} | loss={accum_loss:.4f}{val_str} | {toks_s:.0f} tok/s | ETA {eta:.1f}s",
                 flush=True,
             )
 
         if do_save:
             save_allstats_safetensors(out_path, model, total_step, args.seed)
-            print(f"  [checkpoint] saved step={total_step} -> {out_path}", flush=True)
+            print(f"  [Save] checkpoint berkala step={total_step} -> {out_path}", flush=True)
 
     final_step = resumed_step + args.steps
+    print(f"[Stage 4/4] Menyimpan checkpoint akhir step={final_step} -> {out_path}...", flush=True)
     save_allstats_safetensors(out_path, model, final_step, args.seed)
     print(
-        f"Saved Allstats .safetensors checkpoint to {out_path} ({out_path.stat().st_size:,} bytes)",
+        f"[Stage 4/4] Tersimpan: {out_path} ({out_path.stat().st_size:,} bytes)",
         flush=True,
     )
 
     if args.export_parity_json:
+        print("[Stage 4/4] Mengekspor fixture paritas PyTorch...", flush=True)
         model.eval()
         sample_prompt = "Tingkat Pengangguran Terbuka (TPT) adalah persentase"
         sample_ids = tokenizer.encode(sample_prompt, add_bos=True, add_eos=False)[:seq_len]
@@ -949,7 +1045,7 @@ def main() -> None:
         parity_path = Path(args.export_parity_json)
         parity_path.parent.mkdir(parents=True, exist_ok=True)
         parity_path.write_text(json.dumps(parity_payload), encoding="utf-8")
-        print(f"Exported PyTorch parity fixture to {parity_path}")
+        print(f"[Parity] Fixture tersimpan -> {parity_path}", flush=True)
 
 
 if __name__ == "__main__":

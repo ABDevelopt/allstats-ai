@@ -6,8 +6,21 @@ use std::time::Instant;
 fn main() {
     let t0 = Instant::now();
 
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let mut out_dir = PathBuf::from("data/processed/allstats_v0.1");
+    let mut i = 0usize;
+    while i < args.len() {
+        if args[i] == "--out" && i + 1 < args.len() {
+            out_dir = PathBuf::from(&args[i + 1]);
+            i += 2;
+        } else {
+            i += 1;
+        }
+    }
+
     let candidate_dirs = [
         PathBuf::from("data/raw/bps_ontology"),
+        PathBuf::from("data/raw/bps_webapi"),
         PathBuf::from("data/raw/wikipedia_id"),
     ];
     let mut raw_dirs = Vec::new();
@@ -26,7 +39,6 @@ fn main() {
         std::process::exit(1);
     }
 
-    let out_dir = PathBuf::from("data/processed/allstats_v0.1");
     let config = PipelineConfig::default();
     let report = run_pipeline(&raw_dirs, &out_dir, &config).expect("pipeline failed");
 
