@@ -525,18 +525,29 @@ class AllstatsTransformerDecoder(nn.Module):
         max_new_tokens: int = 40,
         temperature: float = 0.0,
         top_k: Optional[int] = 40,
+        repetition_penalty: float = 1.15,
+        stop_strings: Tuple[str, ...] = ("<|end|>", "<|user|>", "<|system|>"),
     ) -> str:
         self.eval()
         device = self.token_emb.weight.device
-        ids = tokenizer.encode(prompt, add_bos=True, add_eos=False)
+        prompt_ids = tokenizer.encode(prompt, add_bos=True, add_eos=False)
         max_ctx = int(self.cfg["max_seq_len"])
-        if len(ids) >= max_ctx:
-            ids = ids[-(max_ctx - 1) :]
+        if len(prompt_ids) >= max_ctx:
+            prompt_ids = prompt_ids[-(max_ctx - 1) :]
+        ids = list(prompt_ids)
+        gen_ids: List[int] = []
         for _ in range(max_new_tokens):
             if len(ids) >= max_ctx:
                 break
             x = torch.tensor([ids], dtype=torch.long, device=device)
             logits = self.float()(x)[0, -1, :]
+            if repetition_penalty > 1.0 and ids:
+                seen_toks = list(set(ids[-128:]))
+                idx_t = torch.tensor(seen_toks, dtype=torch.long, device=logits.device)
+                vals = logits[idx_t]
+                logits[idx_t] = torch.where(
+                    vals > 0, vals / repetition_penalty, vals * repetition_penalty
+                )
             if temperature <= 0.0:
                 next_id = int(torch.argmax(logits).item())
             else:
@@ -549,7 +560,20 @@ class AllstatsTransformerDecoder(nn.Module):
             if next_id == BPE_EOS_ID:
                 break
             ids.append(next_id)
-        return tokenizer.decode(ids)
+            gen_ids.append(next_id)
+            if stop_strings:
+                gen_txt = tokenizer.decode(gen_ids)
+                if any(s in gen_txt for s in stop_strings):
+                    break
+        gen_txt = tokenizer.decode(gen_ids)
+        if stop_strings:
+            cut_at = len(gen_txt)
+            for s in stop_strings:
+                pos = gen_txt.find(s)
+                if pos != -1 and pos < cut_at:
+                    cut_at = pos
+            gen_txt = gen_txt[:cut_at].rstrip()
+        return tokenizer.decode(prompt_ids) + gen_txt
 
 
 def save_allstats_safetensors(
@@ -789,8 +813,9 @@ def _encode_chat_messages(
         is_asst = role == "assistant"
         ids.extend(body_toks)
         masked.extend([not is_asst] * len(body_toks))
+    ends_with_asst = bool(messages) and str(messages[-1].get("role", "")).lower() == "assistant"
     ids.append(BPE_EOS_ID)
-    masked.append(True)
+    masked.append(not ends_with_asst)
 
     if len(ids) > seq_len + 1 and all(masked[1 : seq_len + 1]):
         first_unmasked = next((idx for idx, m in enumerate(masked) if not m), None)
