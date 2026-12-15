@@ -984,7 +984,8 @@ def main() -> None:
     cache_dir = Path(args.token_cache_dir) if args.token_cache_dir else None
     print(
         f"=== Allstats GPU Scaling Trainer ===\n"
-        f"[Stage 1/4] Model siap: family={args.family} | mode={args.mode} | device={device} (amp={use_amp}) | "
+        f"[Stage 1/4] Model siap: family={args.family} | mode={args.mode} | device={device} "
+        f"(amp={use_amp}, dtype={amp_dtype if use_amp else torch.float32}) | "
         f"params={n_params:,} | vocab={cfg['vocab_size']} | seq_len={seq_len}\n"
         f"            opt=[sdpa=True, compile={compiled}, fused_adamw={fused_adamw}, "
         f"grad_scaler={use_grad_scaler}, tok_cache={cache_dir is not None}]",
@@ -1045,8 +1046,8 @@ def main() -> None:
             flush=True,
         )
 
-    warmup = max(1, args.steps // 10)
-    np_rng = np.random.default_rng(args.seed)
+    warmup = min(50, max(1, args.steps // 20)) if resumed_step > 0 else max(1, args.steps // 10)
+    np_rng = np.random.default_rng(args.seed + resumed_step)
     arange_seq = np.arange(seq_len + 1, dtype=np.int64)[None, :]
 
     def lr_at(step: int) -> float:
