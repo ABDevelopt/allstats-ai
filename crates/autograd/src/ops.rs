@@ -502,3 +502,117 @@ pub fn cross_entropy(
         }),
     ))
 }
+
+/// Precomputes `(cos, sin)` tables of shape `[max_seq_len, head_dim / 2]` for RoPE.
+pub fn precompute_rope_freqs(max_seq_len: usize, head_dim: usize, base: f32) -> (Tensor, Tensor) {
+    assert!(
+        head_dim > 0 && head_dim.is_multiple_of(2),
+        "RoPE head_dim must be non-zero and even, got {head_dim}"
+    );
+    let half = head_dim / 2;
+    let mut cos_data = Vec::with_capacity(max_seq_len * half);
+    let mut sin_data = Vec::with_capacity(max_seq_len * half);
+    let inv_freqs: Vec<f32> = (0..half)
+        .map(|j| 1.0_f32 / base.powf((2 * j) as f32 / (head_dim as f32)))
+        .collect();
+
+    for pos in 0..max_seq_len {
+        let p = pos as f32;
+        for &inv in &inv_freqs {
+            let angle = p * inv;
+            cos_data.push(angle.cos());
+            sin_data.push(angle.sin());
+        }
+    }
+    (
+        Tensor::new(cos_data, vec![max_seq_len, half]).expect("rope cos"),
+        Tensor::new(sin_data, vec![max_seq_len, half]).expect("rope sin"),
+    )
+}
+
+/// Applies Rotary Position Embedding (RoPE) to `x` of shape `[B, H, T, D]`.
+pub fn rope_apply(
+    x: &Var,
+    cos: &Tensor,
+    sin: &Tensor,
+    start_pos: usize,
+) -> Result<Var, TensorError> {
+    let x_t = x.data();
+    if x_t.ndim() != 4 {
+        return Err(TensorError::InvalidShape(format!(
+            "rope_apply expects 4D [B, H, T, D], got {:?}",
+            x_t.shape
+        )));
+    }
+    let d = x_t.shape[3];
+    let t_len = x_t.shape[2];
+    if d == 0 || !d.is_multiple_of(2) {
+        return Err(TensorError::InvalidShape(format!(
+            "rope_apply expects even head_dim, got {d}"
+        )));
+    }
+    let half = d / 2;
+    if cos.ndim() != 2 || cos.shape != sin.shape || cos.shape[1] != half {
+        return Err(TensorError::InvalidShape(format!(
+            "rope cos/sin shape mismatch: {:?} vs {:?} (expected [max_len, {half}])",
+            cos.shape, sin.shape
+        )));
+    }
+    if start_pos + t_len > cos.shape[0] {
+        return Err(TensorError::InvalidShape(format!(
+            "rope sequence end {} exceeds max_seq_len {}",
+            start_pos + t_len,
+            cos.shape[0]
+        )));
+    }
+
+    let out_data = apply_rope_rotation(&x_t.data, &x_t.shape, cos, sin, start_pos, true);
+    let out = Tensor::new(out_data, x_t.shape.clone())?;
+    let cos_c = cos.clone();
+    let sin_c = sin.clone();
+    let x_shape = x_t.shape;
+
+    Ok(Var::from_op(
+        out,
+        vec![x.clone()],
+        Box::new(move |g| {
+            let dx = apply_rope_rotation(&g.data, &x_shape, &cos_c, &sin_c, start_pos, false);
+            vec![Tensor::new(dx, x_shape.clone()).expect("rope backward")]
+        }),
+    ))
+}
+
+fn apply_rope_rotation(
+    data: &[f32],
+    shape: &[usize],
+    cos: &Tensor,
+    sin: &Tensor,
+    start_pos: usize,
+    forward: bool,
+) -> Vec<f32> {
+    let b = shape[0];
+    let h = shape[1];
+    let t_len = shape[2];
+    let d = shape[3];
+    let half = d / 2;
+    let sign = if forward { 1.0_f32 } else { -1.0_f32 };
+
+    let mut out = vec![0.0_f32; data.len()];
+    for bi in 0..b {
+        for hi in 0..h {
+            for ti in 0..t_len {
+                let row_off = ((bi * h + hi) * t_len + ti) * d;
+                let freq_off = (start_pos + ti) * half;
+                for j in 0..half {
+                    let c = cos.data[freq_off + j];
+                    let s = sign * sin.data[freq_off + j];
+                    let x0 = data[row_off + j];
+                    let x1 = data[row_off + half + j];
+                    out[row_off + j] = x0 * c - x1 * s;
+                    out[row_off + half + j] = x0 * s + x1 * c;
+                }
+            }
+        }
+    }
+    out
+}

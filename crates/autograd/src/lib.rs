@@ -3,7 +3,7 @@ pub mod ops;
 pub mod var;
 
 pub use grad_check::check_gradients;
-pub use ops::{cross_entropy, embedding_lookup};
+pub use ops::{cross_entropy, embedding_lookup, precompute_rope_freqs, rope_apply};
 pub use var::{is_grad_enabled, no_grad, unbroadcast, Var};
 
 #[cfg(test)]
@@ -136,5 +136,31 @@ mod tests {
         let x = Var::param(Tensor::scalar(2.0));
         let y = no_grad(|| x.mul(&x).unwrap());
         assert!(!y.requires_grad());
+    }
+
+    #[test]
+    fn test_rope_apply_grad_check() {
+        let mut rng = SeededRng::seed_from_u64(55);
+        let x = Var::param(Tensor::randn(vec![2, 2, 4, 6], 0.0, 0.7, &mut rng));
+        let w = Var::constant(Tensor::randn(vec![2, 2, 4, 6], 0.0, 0.5, &mut rng));
+        let (cos, sin) = precompute_rope_freqs(16, 6, 10000.0);
+
+        for start_pos in [0usize, 3] {
+            let res = check_gradients(
+                "rope_apply",
+                &[&x],
+                || {
+                    rope_apply(&x, &cos, &sin, start_pos)
+                        .unwrap()
+                        .mul(&w)
+                        .unwrap()
+                        .sum_all()
+                },
+                1e-3,
+                3e-3,
+                2e-2,
+            );
+            assert!(res.is_ok(), "start_pos={start_pos}: {res:?}");
+        }
     }
 }

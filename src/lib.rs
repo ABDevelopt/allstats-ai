@@ -8,3 +8,4 @@ pub use allstats_nn as nn;
 pub use allstats_optim as optim;
 pub use allstats_tensor as tensor;
 pub use allstats_tokenizer as tokenizer;
+pub use allstats_transformer as transformer;
