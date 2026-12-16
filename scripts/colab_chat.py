@@ -40,11 +40,16 @@ DEFAULT_SYSTEM_PROMPT = (
 )
 
 
-def _read_ckpt_meta(ckpt_path: Path) -> Tuple[Dict[str, object], str]:
+def _read_ckpt_full_meta(ckpt_path: Path) -> Dict[str, str]:
     with ckpt_path.open("rb") as f:
         hlen = struct.unpack("<Q", f.read(8))[0]
         hdr = json.loads(f.read(hlen).decode("utf-8"))
     meta = hdr.get("__metadata__", {})
+    return {str(k): str(v) for k, v in meta.items()}
+
+
+def _read_ckpt_meta(ckpt_path: Path) -> Tuple[Dict[str, object], str]:
+    meta = _read_ckpt_full_meta(ckpt_path)
     cfg = json.loads(meta["allstats_config"])
     step = str(meta.get("step", "?"))
     return cfg, step
@@ -83,14 +88,24 @@ def discover_checkpoint_and_tokenizer(
 
     tok_path = Path(tok_arg) if tok_arg else None
     if tok_path is None or not tok_path.exists():
-        cfg, _ = _read_ckpt_meta(ckpt_path)
+        meta = _read_ckpt_full_meta(ckpt_path)
+        cfg = json.loads(meta["allstats_config"])
         need_vocab = int(cfg["vocab_size"])
-        for cand in tok_candidates:
-            if cand.exists():
-                t_cand = AllstatsBpeTokenizer(cand)
-                if t_cand.vocab_size == need_vocab:
-                    tok_path = cand
-                    break
+        need_sha = meta.get("tokenizer_sha256", "")
+        if need_sha:
+            for cand in tok_candidates:
+                if cand.exists():
+                    t_cand = AllstatsBpeTokenizer(cand)
+                    if t_cand.sha256 == need_sha:
+                        tok_path = cand
+                        break
+        if tok_path is None:
+            for cand in tok_candidates:
+                if cand.exists():
+                    t_cand = AllstatsBpeTokenizer(cand)
+                    if t_cand.vocab_size == need_vocab:
+                        tok_path = cand
+                        break
         if tok_path is None:
             tok_path = next((p for p in tok_candidates if p.exists()), None)
 
@@ -203,7 +218,9 @@ class AllstatsColabChat:
                 f"Vocab mismatch: checkpoint={cfg['vocab_size']} vs tokenizer={self.tok.vocab_size}"
             )
         self.model = AllstatsTransformerDecoder(cfg).to(self.device)
-        load_allstats_safetensors_into(ckpt_path, self.model)
+        load_allstats_safetensors_into(
+            ckpt_path, self.model, expected_tokenizer_sha256=self.tok.sha256
+        )
         self.model.eval()
         self.ckpt_path = ckpt_path
         self.tok_path = tok_path
@@ -242,21 +259,16 @@ class AllstatsColabChat:
         prompt = format_chat_prompt(turn_msgs)
 
         t0 = time.perf_counter()
-        full_out = self.model.generate(
+        reply = self.model.generate(
             self.tok,
             prompt,
             max_new_tokens=self.max_new_tokens,
             temperature=self.temperature,
             top_k=self.top_k,
             repetition_penalty=self.repetition_penalty,
-        )
+            return_only_new=True,
+        ).strip()
         dt = time.perf_counter() - t0
-        if full_out.startswith(prompt):
-            reply = full_out[len(prompt) :].strip()
-        else:
-            marker = "<|assistant|>\n"
-            pos = full_out.rfind(marker)
-            reply = (full_out[pos + len(marker) :] if pos != -1 else full_out).strip()
         if not reply:
             reply = "(model tidak menghasilkan token baru)"
         # Save clean user query in history so RAG snippets don't bloat later turns

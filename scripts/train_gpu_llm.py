@@ -7,7 +7,7 @@ split-half RoPE, Causal MHA, SwiGLU FFN, untied lm_head) and writes native
 `.safetensors` checkpoints directly readable by Pure Rust `TransformerDecoder`
 and `QuantizedDecoder` (INT8 + KV-cache).
 
-Zero external pip dependencies beyond `torch` + Python stdlib.
+Zero external pip dependencies beyond `torch`, `numpy`, and Python stdlib.
 
 Example (train BPE tokenizer only):
   python scripts/train_gpu_llm.py --train-bpe-out checkpoints/bpe_v0.2.json --bpe-vocab 16384 --steps 0
@@ -23,6 +23,7 @@ from __future__ import annotations
 import argparse
 from collections import Counter, defaultdict
 import copy
+import hashlib
 import heapq
 import json
 import math
@@ -343,7 +344,9 @@ class AllstatsBpeTokenizer:
     def __init__(self, json_path: str | Path) -> None:
         json_path = Path(json_path)
         self.source_path = json_path
-        raw = json.loads(json_path.read_text(encoding="utf-8"))
+        raw_bytes = json_path.read_bytes()
+        self.sha256: str = hashlib.sha256(raw_bytes).hexdigest()
+        raw = json.loads(raw_bytes.decode("utf-8"))
         merges_raw = raw["merges"]
         self.vocab_bytes: List[bytes] = [b"<pad>", b"<unk>", b"<bos>", b"<eos>"] + [
             bytes([b]) for b in range(256)
@@ -536,13 +539,17 @@ class AllstatsTransformerDecoder(nn.Module):
         top_k: Optional[int] = 40,
         repetition_penalty: float = 1.15,
         stop_strings: Tuple[str, ...] = ("<|end|>", "<|user|>", "<|system|>"),
+        return_only_new: bool = False,
     ) -> str:
         self.eval()
         device = self.token_emb.weight.device
         prompt_ids = tokenizer.encode(prompt, add_bos=True, add_eos=False)
         max_ctx = int(self.cfg["max_seq_len"])
-        if len(prompt_ids) >= max_ctx:
-            prompt_ids = prompt_ids[-(max_ctx - 1) :]
+        max_new_tokens = max(0, int(max_new_tokens))
+        reserve_new = min(max_new_tokens, max(16, max_ctx // 4)) if max_new_tokens > 0 else 0
+        max_prompt_len = max(1, max_ctx - reserve_new)
+        if len(prompt_ids) > max_prompt_len:
+            prompt_ids = prompt_ids[-max_prompt_len:]
         ids = list(prompt_ids)
         gen_ids: List[int] = []
         for _ in range(max_new_tokens):
@@ -582,11 +589,18 @@ class AllstatsTransformerDecoder(nn.Module):
                 if pos != -1 and pos < cut_at:
                     cut_at = pos
             gen_txt = gen_txt[:cut_at].rstrip()
+        if return_only_new:
+            return gen_txt
         return tokenizer.decode(prompt_ids) + gen_txt
 
 
 def save_allstats_safetensors(
-    path: Path, model: AllstatsTransformerDecoder, step: int, seed: int
+    path: Path,
+    model: AllstatsTransformerDecoder,
+    step: int,
+    seed: int,
+    tokenizer_sha256: str = "",
+    stage_mode: str = "",
 ) -> None:
     """Atomically writes `.safetensors` with `[in, out]` transposed Linear weights matching Rust 1:1."""
     named: Dict[str, torch.Tensor] = {}
@@ -630,15 +644,18 @@ def save_allstats_safetensors(
         "rope_base": float(model.cfg["rope_base"]),
         "rms_eps": float(model.cfg["rms_eps"]),
     }
-    header: Dict[str, object] = {
-        "__metadata__": {
-            "format": "allstats_safetensors_v1",
-            "allstats_config": json.dumps(cfg_meta, separators=(",", ":")),
-            "step": str(step),
-            "seed": str(seed),
-            "trainer": "pytorch_gpu_scaling_bridge",
-        }
+    meta_payload: Dict[str, str] = {
+        "format": "allstats_safetensors_v1",
+        "allstats_config": json.dumps(cfg_meta, separators=(",", ":")),
+        "step": str(step),
+        "seed": str(seed),
+        "trainer": "pytorch_gpu_scaling_bridge",
     }
+    if tokenizer_sha256:
+        meta_payload["tokenizer_sha256"] = str(tokenizer_sha256)
+    if stage_mode:
+        meta_payload["stage_mode"] = str(stage_mode)
+    header: Dict[str, object] = {"__metadata__": meta_payload}
 
     chunks: List[bytes] = []
     offset = 0
@@ -665,24 +682,86 @@ def save_allstats_safetensors(
 
 
 def load_allstats_safetensors_into(
-    path: str | Path, model: AllstatsTransformerDecoder
+    path: str | Path,
+    model: AllstatsTransformerDecoder,
+    expected_tokenizer_sha256: Optional[str] = None,
 ) -> Dict[str, str]:
     raw = Path(path).read_bytes()
+    if len(raw) < 8:
+        raise ValueError(f"Invalid safetensors file (too short): {path}")
     hlen = struct.unpack("<Q", raw[:8])[0]
     hdr = json.loads(raw[8 : 8 + hlen].decode("utf-8"))
     buf = raw[8 + hlen :]
-    meta = hdr.get("__metadata__", {})
-    sd = model.state_dict()
+    meta = {str(k): str(v) for k, v in (hdr.get("__metadata__") or {}).items()}
+
+    if "allstats_config" in meta:
+        ckpt_cfg = json.loads(meta["allstats_config"])
+        ckpt_vocab = int(ckpt_cfg.get("vocab_size", -1))
+        model_vocab = int(model.cfg["vocab_size"])
+        if ckpt_vocab != model_vocab:
+            raise ValueError(
+                f"Checkpoint vocab_size mismatch: checkpoint={ckpt_vocab} vs model={model_vocab}"
+            )
+
+    if expected_tokenizer_sha256 and meta.get("tokenizer_sha256"):
+        if meta["tokenizer_sha256"] != str(expected_tokenizer_sha256):
+            raise ValueError(
+                f"Tokenizer SHA-256 mismatch: checkpoint={meta['tokenizer_sha256']} "
+                f"vs tokenizer={expected_tokenizer_sha256}"
+            )
+
+    expected_sd = model.state_dict()
+    loaded_sd: Dict[str, torch.Tensor] = {}
     for k, info in hdr.items():
-        if k == "__metadata__" or k not in sd:
+        if k == "__metadata__":
             continue
+        if not isinstance(info, dict) or "data_offsets" not in info or "shape" not in info:
+            raise ValueError(f"Invalid safetensors tensor header for '{k}' in {path}")
+        dtype_str = str(info.get("dtype", "F32"))
+        if dtype_str != "F32":
+            raise ValueError(f"Unsupported tensor dtype '{dtype_str}' for '{k}' in {path}")
         s, e = info["data_offsets"]
         arr = torch.frombuffer(bytearray(buf[s:e]), dtype=torch.float32).view(info["shape"]).clone()
         if k != "token_emb.weight" and k.endswith(".weight"):
             arr = arr.transpose(0, 1).contiguous()
-        sd[k] = arr
-    model.load_state_dict(sd, strict=False)
-    return {str(k): str(v) for k, v in meta.items()}
+        loaded_sd[k] = arr
+
+    missing = sorted(set(expected_sd.keys()) - set(loaded_sd.keys()))
+    unexpected = sorted(set(loaded_sd.keys()) - set(expected_sd.keys()))
+    if missing or unexpected:
+        raise RuntimeError(
+            f"Safetensors state_dict mismatch in {path}: missing={missing}, unexpected={unexpected}"
+        )
+    for k, exp_t in expected_sd.items():
+        if tuple(loaded_sd[k].shape) != tuple(exp_t.shape):
+            raise RuntimeError(
+                f"Safetensors shape mismatch for '{k}' in {path}: "
+                f"expected={tuple(exp_t.shape)}, got={tuple(loaded_sd[k].shape)}"
+            )
+
+    model.load_state_dict(loaded_sd, strict=True)
+    return meta
+
+
+def train_state_path_for(ckpt_path: Path) -> Path:
+    return Path(f"{ckpt_path}.train_state.pt")
+
+
+def resolve_train_state_path(ckpt_path: Path) -> Path:
+    primary = train_state_path_for(ckpt_path)
+    if primary.exists():
+        return primary
+    alt = ckpt_path.with_suffix(".train_state.pt")
+    if alt.exists():
+        return alt
+    return primary
+
+
+def save_train_state(path: Path, payload: Dict[str, object]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = path.with_name(path.name + ".tmp")
+    torch.save(payload, tmp_path)
+    os.replace(tmp_path, path)
 
 
 def load_pretrain_tokens(
@@ -789,18 +868,41 @@ def open_token_bin_memmap(
     if not bin_path.exists():
         raise FileNotFoundError(f"Binary token file tidak ditemukan ({label}): {bin_path}")
     np_dtype = np.uint16 if tokenizer.vocab_size <= 65535 else np.uint32
+    itemsize = np.dtype(np_dtype).itemsize
+    file_size = bin_path.stat().st_size
+    if file_size % itemsize != 0:
+        raise ValueError(
+            f"Ukuran file .bin tidak valid ({file_size} bytes bukan kelipatan {itemsize}) untuk {bin_path}"
+        )
     state_path = bin_path.with_suffix(".state.json")
     if state_path.exists():
         meta = json.loads(state_path.read_text(encoding="utf-8"))
-        if int(meta.get("vocab_size", -1)) != tokenizer.vocab_size:
+        if "vocab_size" in meta and int(meta.get("vocab_size", -1)) != tokenizer.vocab_size:
             raise ValueError(
                 f"Vocab mismatch di {state_path}: bin={meta.get('vocab_size')} vs tokenizer={tokenizer.vocab_size}"
             )
+        if meta.get("tokenizer_sha256") and str(meta["tokenizer_sha256"]) != tokenizer.sha256:
+            raise ValueError(
+                f"Tokenizer SHA-256 mismatch di {state_path}: "
+                f"bin={meta['tokenizer_sha256']} vs tokenizer={tokenizer.sha256}"
+            )
     t0 = time.perf_counter()
+    if file_size == 0:
+        if label == "train":
+            raise ValueError(f"Binary token file kosong ({label}): {bin_path}")
+        return np.empty(0, dtype=np_dtype)
     arr = np.memmap(bin_path, dtype=np_dtype, mode="r")
+    chunk_size = 16_777_216
+    for start in range(0, len(arr), chunk_size):
+        max_id = int(arr[start : start + chunk_size].max())
+        if max_id >= tokenizer.vocab_size:
+            raise ValueError(
+                f"Token ID out of bounds di {bin_path} ({label}): "
+                f"max_id={max_id} >= vocab_size={tokenizer.vocab_size}"
+            )
     dt_ms = (time.perf_counter() - t0) * 1000.0
     print(
-        f"  [Memmap {label}] {len(arr):,} tokens ({bin_path.stat().st_size / (1024 * 1024):.1f} MB) "
+        f"  [Memmap {label}] {len(arr):,} tokens ({file_size / (1024 * 1024):.1f} MB) "
         f"dimuat dalam {dt_ms:.1f} ms ({bin_path})",
         flush=True,
     )
@@ -808,21 +910,31 @@ def open_token_bin_memmap(
 
 
 def _encode_chat_messages(
-    messages: List[Dict[str, str]], tokenizer: AllstatsBpeTokenizer, seq_len: int
+    messages: List[Dict[str, str]],
+    tokenizer: AllstatsBpeTokenizer,
+    seq_len: int,
+    last_assistant_only: bool = False,
 ) -> Optional[Tuple[List[int], List[int]]]:
+    valid_msgs = [m for m in messages if isinstance(m, dict)]
+    if not valid_msgs:
+        return None
+    last_asst_idx = max(
+        (idx for idx, m in enumerate(valid_msgs) if str(m.get("role", "")).lower() == "assistant"),
+        default=-1,
+    )
     ids: List[int] = [BPE_BOS_ID]
     masked: List[bool] = [True]
-    for msg in messages:
+    for idx, msg in enumerate(valid_msgs):
         role = str(msg.get("role", "user")).lower()
         content = str(msg.get("content", "")).strip()
         tag_toks = tokenizer.encode(f"<|{role}|>\n", add_bos=False, add_eos=False)
         body_toks = tokenizer.encode(f"{content}\n<|end|>\n", add_bos=False, add_eos=False)
         ids.extend(tag_toks)
         masked.extend([True] * len(tag_toks))
-        is_asst = role == "assistant"
+        is_asst = role == "assistant" and (not last_assistant_only or idx == last_asst_idx)
         ids.extend(body_toks)
         masked.extend([not is_asst] * len(body_toks))
-    ends_with_asst = bool(messages) and str(messages[-1].get("role", "")).lower() == "assistant"
+    ends_with_asst = bool(valid_msgs) and str(valid_msgs[-1].get("role", "")).lower() == "assistant"
     ids.append(BPE_EOS_ID)
     masked.append(not ends_with_asst)
 
@@ -851,6 +963,212 @@ def _encode_chat_messages(
     return inp, tgt
 
 
+def _read_jsonl_records(jsonl_path: Path, limit: int = 0) -> List[Dict[str, Any]]:
+    if not jsonl_path.exists():
+        raise FileNotFoundError(f"JSONL file tidak ditemukan: {jsonl_path}")
+    records: List[Dict[str, Any]] = []
+    with jsonl_path.open("r", encoding="utf-8") as f:
+        for line in f:
+            if limit > 0 and len(records) >= limit:
+                break
+            s = line.strip()
+            if not s:
+                continue
+            rec = json.loads(s)
+            if isinstance(rec, dict):
+                records.append(rec)
+    return records
+
+
+def _norm_ws(text: object) -> str:
+    return " ".join(str(text or "").split())
+
+
+def _record_leakage_keys(
+    rec: Dict[str, Any], kind: str
+) -> Tuple[str, str, Optional[str], Optional[str]]:
+    if kind == "dpo":
+        p_msgs = rec.get("prompt_messages")
+        if isinstance(p_msgs, list) and p_msgs:
+            p_txt = "\n".join(
+                f"{str(m.get('role', '')).strip().lower()}:{_norm_ws(m.get('content', ''))}"
+                for m in p_msgs
+                if isinstance(m, dict)
+            )
+        else:
+            p_txt = _norm_ws(rec.get("prompt", ""))
+        c_txt = _norm_ws(rec.get("chosen", ""))
+        r_txt = _norm_ws(rec.get("rejected", ""))
+        canonical = f"{p_txt}\n<C>{c_txt}\n<R>{r_txt}"
+    else:
+        msgs = rec.get("messages")
+        if isinstance(msgs, list) and msgs:
+            canonical = "\n".join(
+                f"{str(m.get('role', '')).strip().lower()}:{_norm_ws(m.get('content', ''))}"
+                for m in msgs
+                if isinstance(m, dict)
+            )
+        else:
+            canonical = _norm_ws(rec.get("text", ""))
+
+    content_hash = hashlib.blake2b(canonical.encode("utf-8", errors="ignore"), digest_size=16).hexdigest()
+    fam_raw = str(rec.get("family_id") or "").strip()
+    doc_raw = str(rec.get("source_document_id") or rec.get("document_id") or "").strip()
+    family_id = fam_raw or None
+    doc_id = doc_raw or None
+    group_key = (
+        f"fam:{family_id}"
+        if family_id
+        else (f"doc:{doc_id}" if doc_id else f"hash:{content_hash}")
+    )
+    return content_hash, group_key, family_id, doc_id
+
+
+def _dedup_and_split_records(
+    records: List[Dict[str, Any]],
+    kind: str,
+    seed: int,
+    val_cap: int,
+    want_val: bool,
+) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+    seen_hashes: Set[str] = set()
+    groups_map: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
+    dedup_count = 0
+    for rec in records:
+        c_hash, g_key, _, _ = _record_leakage_keys(rec, kind)
+        if c_hash in seen_hashes:
+            continue
+        seen_hashes.add(c_hash)
+        groups_map[g_key].append(rec)
+        dedup_count += 1
+
+    group_keys = sorted(groups_map.keys())
+    rng = random.Random(seed)
+    rng.shuffle(group_keys)
+
+    if not want_val or dedup_count < 10 or len(group_keys) < 2:
+        train_out = [r for k in group_keys for r in groups_map[k]]
+        return train_out, []
+
+    target_val = min(val_cap, max(1, dedup_count // 10))
+    val_out: List[Dict[str, Any]] = []
+    train_out: List[Dict[str, Any]] = []
+    for idx, k in enumerate(group_keys):
+        grp = groups_map[k]
+        remaining_groups = len(group_keys) - idx - 1
+        if len(val_out) < target_val and remaining_groups >= 1 and (len(val_out) + len(grp)) <= max(target_val, dedup_count // 2):
+            val_out.extend(grp)
+        else:
+            train_out.extend(grp)
+    if not train_out and val_out:
+        # Ensure training split stays non-empty if one huge group appeared first
+        train_out = val_out
+        val_out = []
+    return train_out, val_out
+
+
+def _verify_zero_record_overlap(
+    train_records: List[Dict[str, Any]],
+    val_records: List[Dict[str, Any]],
+    kind: str,
+) -> None:
+    train_hashes: Set[str] = set()
+    train_fams: Set[str] = set()
+    train_docs: Set[str] = set()
+    for rec in train_records:
+        c_hash, _, fam, doc = _record_leakage_keys(rec, kind)
+        train_hashes.add(c_hash)
+        if fam is not None:
+            train_fams.add(fam)
+        if doc is not None:
+            train_docs.add(doc)
+
+    dup_hits = 0
+    fam_hits = 0
+    doc_hits = 0
+    for rec in val_records:
+        c_hash, _, fam, doc = _record_leakage_keys(rec, kind)
+        if c_hash in train_hashes:
+            dup_hits += 1
+        if fam is not None and fam in train_fams:
+            fam_hits += 1
+        if doc is not None and doc in train_docs:
+            doc_hits += 1
+    if dup_hits or fam_hits or doc_hits:
+        raise ValueError(
+            f"Train/Val leakage detected in {kind}: "
+            f"identical_content={dup_hits}, family_id_overlap={fam_hits}, document_id_overlap={doc_hits}"
+        )
+
+
+def _verify_zero_encoded_overlap(
+    train_items: List[Tuple[List[int], ...]],
+    val_items: List[Tuple[List[int], ...]],
+    kind: str,
+) -> None:
+    if not train_items or not val_items:
+        return
+    train_set = {tuple(tuple(part) for part in item) for item in train_items}
+    overlap = sum(1 for item in val_items if tuple(tuple(part) for part in item) in train_set)
+    if overlap > 0:
+        raise ValueError(f"Encoded Train/Val leakage detected in {kind}: overlapping_samples={overlap}")
+
+
+def _sft_record_to_pair(
+    rec: Dict[str, Any], tokenizer: AllstatsBpeTokenizer, seq_len: int
+) -> Optional[Tuple[List[int], List[int]]]:
+    if isinstance(rec.get("messages"), list):
+        return _encode_chat_messages(rec["messages"], tokenizer, seq_len)
+    txt = str(rec.get("text") or "").strip()
+    if not txt:
+        return None
+    topic = rec.get("indicator") or rec.get("scheme") or rec.get("topic") or "statistik"
+    doc_id = rec.get("document_id") or rec.get("source_document_id") or "bps"
+    msgs = [
+        {
+            "role": "system",
+            "content": "Anda adalah Allstats AI, asisten statistik resmi Indonesia.",
+        },
+        {
+            "role": "user",
+            "content": f"Jelaskan definisi atau keterangan mengenai {topic}.",
+        },
+        {
+            "role": "assistant",
+            "content": f"{txt} [{doc_id}]",
+        },
+    ]
+    return _encode_chat_messages(msgs, tokenizer, seq_len)
+
+
+def build_sft_pairs_from_records(
+    records: List[Dict[str, Any]],
+    tokenizer: AllstatsBpeTokenizer,
+    seq_len: int,
+    label: str = "SFT",
+) -> List[Tuple[List[int], List[int]]]:
+    total_docs = len(records)
+    log_every = max(1, min(1000, total_docs // 10)) if total_docs > 0 else 1000
+    t0 = time.perf_counter()
+    pairs: List[Tuple[List[int], List[int]]] = []
+    for seen, rec in enumerate(records, 1):
+        encoded = _sft_record_to_pair(rec, tokenizer, seq_len)
+        if encoded is not None:
+            pairs.append(encoded)
+        if seen == 1 or seen % log_every == 0 or seen == total_docs:
+            dt = max(time.perf_counter() - t0, 1e-6)
+            rate = seen / dt
+            eta = max(0.0, (total_docs - seen) / max(rate, 1e-6))
+            pct = (100.0 * seen) / max(1, total_docs)
+            print(
+                f"  [Encode {label}] {fmt_bar(seen, total_docs)} {pct:5.1f}% "
+                f"({seen:,}/{total_docs:,} rows) | valid={len(pairs):,} | "
+                f"{rate:.0f} rows/s | ETA {eta:.1f}s",
+                flush=True,
+            )
+    return pairs
+
+
 def build_sft_pairs(
     jsonl_path: Path,
     tokenizer: AllstatsBpeTokenizer,
@@ -858,58 +1176,165 @@ def build_sft_pairs(
     limit: int,
     label: str = "SFT",
 ) -> List[Tuple[List[int], List[int]]]:
-    total_docs = count_jsonl_lines(jsonl_path, limit)
+    records = _read_jsonl_records(jsonl_path, limit=limit)
+    return build_sft_pairs_from_records(records, tokenizer, seq_len, label=label)
+
+
+def _encode_dpo_triple_record(
+    rec: Dict[str, Any],
+    tokenizer: AllstatsBpeTokenizer,
+    seq_len: int,
+    last_assistant_only: bool = True,
+) -> Tuple[Optional[Tuple[List[int], List[int], List[int], List[int]]], str]:
+    p_msgs_raw = rec.get("prompt_messages")
+    if not isinstance(p_msgs_raw, list) or not p_msgs_raw:
+        prompt_txt = str(rec.get("prompt") or "").strip()
+        if not prompt_txt:
+            return None, "invalid"
+        p_msgs: List[Dict[str, str]] = [
+            {"role": "system", "content": "Anda adalah Allstats AI, asisten statistik resmi Indonesia."},
+            {"role": "user", "content": prompt_txt},
+        ]
+    else:
+        p_msgs = [m for m in p_msgs_raw if isinstance(m, dict)]
+        if not p_msgs:
+            return None, "invalid"
+
+    chosen_txt = str(rec.get("chosen") or "").strip()
+    rejected_txt = str(rec.get("rejected") or "").strip()
+    if not chosen_txt or not rejected_txt:
+        return None, "invalid"
+
+    asst_tag = tokenizer.encode("<|assistant|>\n", add_bos=False, add_eos=False)
+    c_body = tokenizer.encode(f"{chosen_txt}\n<|end|>\n", add_bos=False, add_eos=False) + [BPE_EOS_ID]
+    r_body = tokenizer.encode(f"{rejected_txt}\n<|end|>\n", add_bos=False, add_eos=False) + [BPE_EOS_ID]
+
+    msg_entries: List[Tuple[str, List[int], List[bool]]] = []
+    for msg in p_msgs:
+        role = str(msg.get("role", "user")).lower()
+        content = str(msg.get("content", "")).strip()
+        tag_toks = tokenizer.encode(f"<|{role}|>\n", add_bos=False, add_eos=False)
+        body_toks = tokenizer.encode(f"{content}\n<|end|>\n", add_bos=False, add_eos=False)
+        toks = tag_toks + body_toks
+        if last_assistant_only or role != "assistant":
+            masks = [True] * len(toks)
+        else:
+            masks = [True] * len(tag_toks) + [False] * len(body_toks)
+        msg_entries.append((role, toks, masks))
+
+    max_total = seq_len + 1
+    max_resp = max(len(c_body), len(r_body))
+    budget_for_prefix = max_total - len(asst_tag) - max_resp
+
+    # Drop oldest non-system history turns identically for chosen & rejected before token-level slicing
+    while len(msg_entries) > 1 and (1 + sum(len(e[1]) for e in msg_entries)) > budget_for_prefix:
+        drop_idx = 1 if (msg_entries[0][0] == "system" and len(msg_entries) > 2) else 0
+        if msg_entries[0][0] == "system" and len(msg_entries) == 2:
+            break
+        msg_entries.pop(drop_idx)
+
+    prefix_ids: List[int] = [BPE_BOS_ID]
+    prefix_mask: List[bool] = [True]
+    for _, toks, masks in msg_entries:
+        prefix_ids.extend(toks)
+        prefix_mask.extend(masks)
+
+    if len(prefix_ids) + len(asst_tag) + max_resp > max_total:
+        min_ctx = min(len(prefix_ids), max(8, seq_len // 4))
+        min_ctx = min(min_ctx, max(0, max_total - len(asst_tag) - 2))
+        avail_prefix = max(min_ctx, max_total - len(asst_tag) - max_resp)
+        if avail_prefix < len(prefix_ids):
+            if avail_prefix <= 0:
+                kept_prefix_ids: List[int] = []
+                kept_prefix_mask: List[bool] = []
+            elif avail_prefix == 1:
+                kept_prefix_ids = prefix_ids[-1:]
+                kept_prefix_mask = prefix_mask[-1:]
+            else:
+                kept_prefix_ids = [BPE_BOS_ID] + prefix_ids[-(avail_prefix - 1) :]
+                kept_prefix_mask = [True] + prefix_mask[-(avail_prefix - 1) :]
+        else:
+            kept_prefix_ids = prefix_ids
+            kept_prefix_mask = prefix_mask
+    else:
+        kept_prefix_ids = prefix_ids
+        kept_prefix_mask = prefix_mask
+
+    shared_prefix_ids = kept_prefix_ids + asst_tag
+    shared_prefix_mask = kept_prefix_mask + [True] * len(asst_tag)
+    avail_resp = max_total - len(shared_prefix_ids)
+    if avail_resp <= 0:
+        return None, "invalid"
+
+    c_resp = c_body[:avail_resp]
+    r_resp = r_body[:avail_resp]
+
+    def _finalize(resp_ids: List[int]) -> Optional[Tuple[List[int], List[int]]]:
+        full_ids = shared_prefix_ids + resp_ids
+        full_mask = shared_prefix_mask + [False] * len(resp_ids)
+        if len(full_ids) < 4:
+            return None
+        inp = full_ids[:-1]
+        tgt = [BPE_PAD_ID if full_mask[j + 1] else full_ids[j + 1] for j in range(len(inp))]
+        if all(t == BPE_PAD_ID for t in tgt):
+            return None
+        while len(inp) < seq_len:
+            inp.append(BPE_PAD_ID)
+            tgt.append(BPE_PAD_ID)
+        return inp, tgt
+
+    c_enc = _finalize(c_resp)
+    r_enc = _finalize(r_resp)
+    if c_enc is None or r_enc is None:
+        return None, "invalid"
+    if c_enc[1] == r_enc[1]:
+        return None, "identical"
+    return (c_enc[0], c_enc[1], r_enc[0], r_enc[1]), "ok"
+
+
+def build_dpo_triples_from_records(
+    records: List[Dict[str, Any]],
+    tokenizer: AllstatsBpeTokenizer,
+    seq_len: int,
+    label: str = "DPO",
+    last_assistant_only: bool = True,
+) -> List[Tuple[List[int], List[int], List[int], List[int]]]:
+    total_docs = len(records)
     log_every = max(1, min(1000, total_docs // 10)) if total_docs > 0 else 1000
     t0 = time.perf_counter()
-    pairs: List[Tuple[List[int], List[int]]] = []
-    seen = 0
-    with jsonl_path.open("r", encoding="utf-8") as f:
-        for line in f:
-            if limit > 0 and seen >= limit:
-                break
-            line = line.strip()
-            if not line:
-                continue
-            seen += 1
-            rec = json.loads(line)
-            if isinstance(rec.get("messages"), list):
-                encoded = _encode_chat_messages(rec["messages"], tokenizer, seq_len)
-                if encoded is not None:
-                    pairs.append(encoded)
-            else:
-                topic = (
-                    rec.get("indicator") or rec.get("scheme") or rec.get("topic") or "statistik"
-                )
-                msgs = [
-                    {
-                        "role": "system",
-                        "content": "Anda adalah Allstats AI, asisten statistik resmi Indonesia.",
-                    },
-                    {
-                        "role": "user",
-                        "content": f"Jelaskan definisi atau keterangan mengenai {topic}.",
-                    },
-                    {
-                        "role": "assistant",
-                        "content": f"{rec['text'].strip()} [{rec['document_id']}]",
-                    },
-                ]
-                encoded = _encode_chat_messages(msgs, tokenizer, seq_len)
-                if encoded is not None:
-                    pairs.append(encoded)
-
-            if seen == 1 or seen % log_every == 0 or seen == total_docs:
-                dt = max(time.perf_counter() - t0, 1e-6)
-                rate = seen / dt
-                eta = max(0.0, (total_docs - seen) / max(rate, 1e-6))
-                pct = (100.0 * seen) / max(1, total_docs)
-                print(
-                    f"  [Encode {label}] {fmt_bar(seen, total_docs)} {pct:5.1f}% "
-                    f"({seen:,}/{total_docs:,} rows) | valid={len(pairs):,} | "
-                    f"{rate:.0f} rows/s | ETA {eta:.1f}s",
-                    flush=True,
-                )
-    return pairs
+    triples: List[Tuple[List[int], List[int], List[int], List[int]]] = []
+    dropped_identical = 0
+    dropped_invalid = 0
+    for seen, rec in enumerate(records, 1):
+        triple, status = _encode_dpo_triple_record(
+            rec, tokenizer, seq_len, last_assistant_only=last_assistant_only
+        )
+        if triple is not None:
+            triples.append(triple)
+        elif status == "identical":
+            dropped_identical += 1
+        else:
+            dropped_invalid += 1
+        if seen == 1 or seen % log_every == 0 or seen == total_docs:
+            dt = max(time.perf_counter() - t0, 1e-6)
+            rate = seen / dt
+            eta = max(0.0, (total_docs - seen) / max(rate, 1e-6))
+            pct = (100.0 * seen) / max(1, total_docs)
+            print(
+                f"  [Encode {label}] {fmt_bar(seen, total_docs)} {pct:5.1f}% "
+                f"({seen:,}/{total_docs:,} rows) | valid={len(triples):,} | "
+                f"dropped_identical={dropped_identical:,} | {rate:.0f} rows/s | ETA {eta:.1f}s",
+                flush=True,
+            )
+    if total_docs > 0:
+        drop_ratio = (100.0 * dropped_identical) / float(total_docs)
+        print(
+            f"  [Encode {label} Summary] valid={len(triples):,}/{total_docs:,} | "
+            f"dropped_identical={dropped_identical:,} ({drop_ratio:.2f}%) | "
+            f"dropped_invalid={dropped_invalid:,}",
+            flush=True,
+        )
+    return triples
 
 
 def build_dpo_triples(
@@ -918,50 +1343,12 @@ def build_dpo_triples(
     seq_len: int,
     limit: int,
     label: str = "DPO",
+    last_assistant_only: bool = True,
 ) -> List[Tuple[List[int], List[int], List[int], List[int]]]:
-    total_docs = count_jsonl_lines(jsonl_path, limit)
-    log_every = max(1, min(1000, total_docs // 10)) if total_docs > 0 else 1000
-    t0 = time.perf_counter()
-    triples: List[Tuple[List[int], List[int], List[int], List[int]]] = []
-    seen = 0
-    with jsonl_path.open("r", encoding="utf-8") as f:
-        for line in f:
-            if limit > 0 and seen >= limit:
-                break
-            line = line.strip()
-            if not line:
-                continue
-            seen += 1
-            rec = json.loads(line)
-            p_msgs = rec.get("prompt_messages")
-            if not isinstance(p_msgs, list) or not p_msgs:
-                prompt_txt = str(rec.get("prompt") or "").strip()
-                if not prompt_txt:
-                    continue
-                p_msgs = [
-                    {"role": "system", "content": "Anda adalah Allstats AI, asisten statistik resmi Indonesia."},
-                    {"role": "user", "content": prompt_txt},
-                ]
-            chosen_txt = str(rec.get("chosen") or "").strip()
-            rejected_txt = str(rec.get("rejected") or "").strip()
-            if not chosen_txt or not rejected_txt:
-                continue
-            c_enc = _encode_chat_messages(p_msgs + [{"role": "assistant", "content": chosen_txt}], tokenizer, seq_len)
-            r_enc = _encode_chat_messages(p_msgs + [{"role": "assistant", "content": rejected_txt}], tokenizer, seq_len)
-            if c_enc is not None and r_enc is not None:
-                triples.append((c_enc[0], c_enc[1], r_enc[0], r_enc[1]))
-            if seen == 1 or seen % log_every == 0 or seen == total_docs:
-                dt = max(time.perf_counter() - t0, 1e-6)
-                rate = seen / dt
-                eta = max(0.0, (total_docs - seen) / max(rate, 1e-6))
-                pct = (100.0 * seen) / max(1, total_docs)
-                print(
-                    f"  [Encode {label}] {fmt_bar(seen, total_docs)} {pct:5.1f}% "
-                    f"({seen:,}/{total_docs:,} rows) | valid={len(triples):,} | "
-                    f"{rate:.0f} rows/s | ETA {eta:.1f}s",
-                    flush=True,
-                )
-    return triples
+    records = _read_jsonl_records(jsonl_path, limit=limit)
+    return build_dpo_triples_from_records(
+        records, tokenizer, seq_len, label=label, last_assistant_only=last_assistant_only
+    )
 
 
 def _sequence_logprobs(logits: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
@@ -982,7 +1369,9 @@ def main() -> None:
     parser.add_argument("--train-bin", default="", help="Optional pre-built uint16/uint32 .bin token file for memmap pretraining")
     parser.add_argument("--val-bin", default="", help="Optional pre-built uint16/uint32 .bin validation token file")
     parser.add_argument("--sft-jsonl", default="", help="Optional JSONL with {\"messages\":...} for SFT")
+    parser.add_argument("--sft-val-jsonl", default="", help="Optional explicit SFT validation JSONL (verified zero overlap)")
     parser.add_argument("--dpo-jsonl", default="", help="Optional JSONL with prompt_messages/chosen/rejected for DPO")
+    parser.add_argument("--dpo-val-jsonl", default="", help="Optional explicit DPO validation JSONL (verified zero overlap)")
     parser.add_argument("--dpo-beta", type=float, default=0.1, help="DPO temperature beta")
     parser.add_argument("--train-bpe-out", default="", help="If set, trains BPE JSON from --train-jsonl")
     parser.add_argument("--bpe-vocab", type=int, default=16384)
@@ -999,13 +1388,17 @@ def main() -> None:
     parser.add_argument("--cosine-total-steps", type=int, default=0, help="Optional global total steps for multi-run cosine decay")
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--max-docs", type=int, default=0, help="0 = load all docs")
-    parser.add_argument("--resume", default="", help="Optional .safetensors checkpoint to resume")
+    parser.add_argument("--init-from", default="", help="Optional .safetensors checkpoint to initialize weights at step 0 (stage transitions)")
+    parser.add_argument("--resume", default="", help="Optional .safetensors checkpoint to resume interrupted training with sidecar .train_state.pt")
     parser.add_argument("--token-cache-dir", default="", help="Optional dir to cache binary uint16/uint32 pretrain tokens for fast reload")
     parser.add_argument("--compile", action="store_true", help="Enable torch.compile(model) on CUDA")
     parser.add_argument("--grad-checkpoint", action="store_true", help="Enable activation checkpointing to fit larger models in VRAM")
     parser.add_argument("--output", default="checkpoints/gpu_bridge_micro.safetensors")
     parser.add_argument("--export-parity-json", default="")
     args = parser.parse_args()
+
+    if args.init_from and args.resume:
+        raise ValueError("Cannot specify both --init-from and --resume in the same run.")
 
     random.seed(args.seed)
     np.random.seed(args.seed)
@@ -1044,16 +1437,68 @@ def main() -> None:
     raw_model = AllstatsTransformerDecoder(cfg).to(device)
     raw_model.grad_checkpoint = bool(args.grad_checkpoint)
     resumed_step = 0
-    if args.resume:
-        meta = load_allstats_safetensors_into(Path(args.resume), raw_model)
-        resumed_step = int(meta.get("step", "0"))
-        print(f"Resumed weights from {args.resume} (previous step={resumed_step})")
+    resume_state: Optional[Dict[str, object]] = None
+    ref_source = ""
+    if args.init_from:
+        init_path = Path(args.init_from)
+        if not init_path.exists():
+            raise FileNotFoundError(f"--init-from checkpoint tidak ditemukan: {init_path}")
+        meta = load_allstats_safetensors_into(
+            init_path, raw_model, expected_tokenizer_sha256=tokenizer.sha256
+        )
+        ref_source = str(init_path)
+        print(
+            f"Initialized weights from {args.init_from} "
+            f"(source step={meta.get('step', '0')}, starting at step=0)"
+        )
+    elif args.resume:
+        resume_path = Path(args.resume)
+        if not resume_path.exists():
+            raise FileNotFoundError(f"--resume checkpoint tidak ditemukan: {resume_path}")
+        meta = load_allstats_safetensors_into(
+            resume_path, raw_model, expected_tokenizer_sha256=tokenizer.sha256
+        )
+        state_pt_path = resolve_train_state_path(resume_path)
+        if not state_pt_path.exists():
+            raise FileNotFoundError(
+                f"Resume membutuhkan sidecar training state: {state_pt_path} "
+                "(gunakan --init-from untuk memuat bobot saja pada awal stage)"
+            )
+        resume_state = torch.load(state_pt_path, map_location="cpu", weights_only=False)
+        if str(resume_state.get("tokenizer_sha256", "")) != tokenizer.sha256:
+            raise ValueError(
+                f"Tokenizer SHA-256 mismatch pada {state_pt_path}: "
+                f"state={resume_state.get('tokenizer_sha256')} vs tokenizer={tokenizer.sha256}"
+            )
+        if int(resume_state.get("vocab_size", -1)) != tokenizer.vocab_size:
+            raise ValueError(
+                f"Vocab mismatch pada {state_pt_path}: "
+                f"state={resume_state.get('vocab_size')} vs tokenizer={tokenizer.vocab_size}"
+            )
+        if str(resume_state.get("stage_mode", "")) != args.mode:
+            raise ValueError(
+                f"Stage mode mismatch pada --resume ({state_pt_path}): "
+                f"state={resume_state.get('stage_mode')} vs --mode={args.mode} "
+                "(gunakan --init-from untuk transisi antar-stage)"
+            )
+        resumed_step = int(resume_state.get("scheduler_step", meta.get("step", "0")))
+        ref_source = str(resume_state.get("ref_source", ""))
+        print(f"Resumed full training state from {args.resume} (step={resumed_step})")
 
     ref_model: Optional[nn.Module] = None
     if args.mode == "dpo":
         ref_model = copy.deepcopy(raw_model).eval()
         for p in ref_model.parameters():
             p.requires_grad_(False)
+        if resume_state is not None:
+            ref_sd = resume_state.get("ref_model_state_dict")
+            if not isinstance(ref_sd, dict):
+                raise RuntimeError(
+                    f"DPO resume state tidak memiliki 'ref_model_state_dict': {args.resume}"
+                )
+            ref_model.load_state_dict(
+                {k: v.to(device) for k, v in ref_sd.items()}, strict=True
+            )
         if use_amp:
             ref_model = ref_model.to(dtype=amp_dtype)
 
@@ -1087,6 +1532,14 @@ def main() -> None:
             raw_model.parameters(), lr=args.lr, betas=(0.9, 0.95), weight_decay=0.1
         )
     scaler = torch.amp.GradScaler("cuda", enabled=use_grad_scaler)
+    if resume_state is not None:
+        opt_sd = resume_state.get("optimizer_state_dict")
+        if not isinstance(opt_sd, dict):
+            raise RuntimeError("Resume state missing 'optimizer_state_dict'")
+        optimizer.load_state_dict(opt_sd)
+        sc_sd = resume_state.get("scaler_state_dict")
+        if use_grad_scaler and isinstance(sc_sd, dict):
+            scaler.load_state_dict(sc_sd)
 
     n_params = sum(p.numel() for p in raw_model.parameters())
     cache_dir = Path(args.token_cache_dir) if args.token_cache_dir else None
@@ -1100,7 +1553,7 @@ def main() -> None:
         flush=True,
     )
 
-    doc_limit = args.max_docs if args.max_docs > 0 else (500 if args.steps <= 25 else 0)
+    doc_limit = max(0, int(args.max_docs))
     print(f"[Stage 2/4] Memuat & mentokenisasi dataset ({args.mode})...", flush=True)
     t_load = time.perf_counter()
     train_stream: Optional[np.ndarray] = None
@@ -1130,6 +1583,12 @@ def main() -> None:
         val_path = Path(args.val_jsonl)
         if args.eval_every > 0 and args.val_bin and Path(args.val_bin).exists():
             val_stream = open_token_bin_memmap(Path(args.val_bin), tokenizer, label="val")
+            if len(val_stream) < seq_len + 2:
+                print(
+                    f"  [Warn] val_bin terlalu kecil ({len(val_stream)} tokens < {seq_len + 2}); evaluasi val_loss dilewati.",
+                    flush=True,
+                )
+                val_stream = None
         elif args.eval_every > 0 and val_path.exists():
             val_stream = load_or_build_token_stream(
                 val_path, tokenizer, doc_limit, cache_dir, label="val"
@@ -1142,14 +1601,35 @@ def main() -> None:
         )
     elif args.mode == "sft":
         sft_src = Path(args.sft_jsonl) if args.sft_jsonl else Path(args.train_jsonl)
-        all_pairs = build_sft_pairs(sft_src, tokenizer, seq_len, doc_limit, label="SFT")
-        if len(all_pairs) < 2:
-            raise RuntimeError("Not enough SFT pairs loaded")
-        rng_split = random.Random(args.seed)
-        rng_split.shuffle(all_pairs)
-        val_n = min(128, max(1, len(all_pairs) // 10)) if (args.eval_every > 0 and len(all_pairs) >= 10) else 0
-        sft_val = all_pairs[:val_n]
-        sft_train = all_pairs[val_n:]
+        if args.sft_val_jsonl:
+            sft_val_src = Path(args.sft_val_jsonl)
+            if not sft_val_src.exists():
+                raise FileNotFoundError(f"--sft-val-jsonl tidak ditemukan: {sft_val_src}")
+            if sft_src.resolve() == sft_val_src.resolve():
+                raise ValueError(f"--sft-jsonl dan --sft-val-jsonl menunjuk file yang sama: {sft_src}")
+            sft_train_recs = _read_jsonl_records(sft_src, limit=doc_limit)
+            sft_val_recs = _read_jsonl_records(sft_val_src, limit=doc_limit)
+            _verify_zero_record_overlap(sft_train_recs, sft_val_recs, kind="SFT")
+        else:
+            raw_sft_recs = _read_jsonl_records(sft_src, limit=doc_limit)
+            sft_train_recs, sft_val_recs = _dedup_and_split_records(
+                raw_sft_recs,
+                kind="sft",
+                seed=args.seed,
+                val_cap=128,
+                want_val=(args.eval_every > 0),
+            )
+        sft_train = build_sft_pairs_from_records(sft_train_recs, tokenizer, seq_len, label="SFT-train")
+        sft_val = (
+            build_sft_pairs_from_records(sft_val_recs, tokenizer, seq_len, label="SFT-val")
+            if sft_val_recs
+            else []
+        )
+        _verify_zero_encoded_overlap(sft_train, sft_val, kind="SFT")
+        if len(sft_train) < 1:
+            raise RuntimeError("Not enough SFT train pairs loaded")
+        if args.sft_val_jsonl and len(sft_val) < 1:
+            raise RuntimeError("Not enough SFT validation pairs loaded from --sft-val-jsonl")
         sft_train_x = torch.tensor([p[0] for p in sft_train], dtype=torch.long)
         sft_train_y = torch.tensor([p[1] for p in sft_train], dtype=torch.long)
         if sft_val:
@@ -1163,14 +1643,39 @@ def main() -> None:
         )
     else:
         dpo_src = Path(args.dpo_jsonl) if args.dpo_jsonl else Path(args.train_jsonl)
-        all_triples = build_dpo_triples(dpo_src, tokenizer, seq_len, doc_limit, label="DPO")
-        if len(all_triples) < 2:
-            raise RuntimeError("Not enough DPO preference pairs loaded")
-        rng_split = random.Random(args.seed)
-        rng_split.shuffle(all_triples)
-        val_n = min(64, max(1, len(all_triples) // 10)) if (args.eval_every > 0 and len(all_triples) >= 10) else 0
-        dpo_val = all_triples[:val_n]
-        dpo_train = all_triples[val_n:]
+        if args.dpo_val_jsonl:
+            dpo_val_src = Path(args.dpo_val_jsonl)
+            if not dpo_val_src.exists():
+                raise FileNotFoundError(f"--dpo-val-jsonl tidak ditemukan: {dpo_val_src}")
+            if dpo_src.resolve() == dpo_val_src.resolve():
+                raise ValueError(f"--dpo-jsonl dan --dpo-val-jsonl menunjuk file yang sama: {dpo_src}")
+            dpo_train_recs = _read_jsonl_records(dpo_src, limit=doc_limit)
+            dpo_val_recs = _read_jsonl_records(dpo_val_src, limit=doc_limit)
+            _verify_zero_record_overlap(dpo_train_recs, dpo_val_recs, kind="DPO")
+        else:
+            raw_dpo_recs = _read_jsonl_records(dpo_src, limit=doc_limit)
+            dpo_train_recs, dpo_val_recs = _dedup_and_split_records(
+                raw_dpo_recs,
+                kind="dpo",
+                seed=args.seed,
+                val_cap=64,
+                want_val=(args.eval_every > 0),
+            )
+        dpo_train = build_dpo_triples_from_records(
+            dpo_train_recs, tokenizer, seq_len, label="DPO-train", last_assistant_only=True
+        )
+        dpo_val = (
+            build_dpo_triples_from_records(
+                dpo_val_recs, tokenizer, seq_len, label="DPO-val", last_assistant_only=True
+            )
+            if dpo_val_recs
+            else []
+        )
+        _verify_zero_encoded_overlap(dpo_train, dpo_val, kind="DPO")
+        if len(dpo_train) < 1:
+            raise RuntimeError("Not enough DPO preference train pairs loaded")
+        if args.dpo_val_jsonl and len(dpo_val) < 1:
+            raise RuntimeError("Not enough DPO preference val pairs loaded from --dpo-val-jsonl")
         dpo_train_cx = torch.tensor([p[0] for p in dpo_train], dtype=torch.long)
         dpo_train_cy = torch.tensor([p[1] for p in dpo_train], dtype=torch.long)
         dpo_train_rx = torch.tensor([p[2] for p in dpo_train], dtype=torch.long)
@@ -1187,8 +1692,33 @@ def main() -> None:
             flush=True,
         )
 
-    warmup = min(50, max(1, args.steps // 20)) if resumed_step > 0 else max(1, args.steps // 10)
-    np_rng = np.random.default_rng(args.seed + resumed_step)
+    np_rng = np.random.default_rng(args.seed)
+    min_lr_ratio = max(0.0, min(1.0, float(args.lr_min_ratio)))
+    if resume_state is not None:
+        warmup = int(resume_state.get("warmup_steps", max(1, args.steps // 10)))
+        saved_total = int(resume_state.get("cosine_total_steps", 0))
+        if args.cosine_total_steps > 0:
+            total_decay_steps = args.cosine_total_steps
+        elif saved_total > resumed_step:
+            total_decay_steps = saved_total
+        else:
+            total_decay_steps = resumed_step + args.steps
+        if "py_rng_state" in resume_state:
+            random.setstate(resume_state["py_rng_state"])
+        if "np_rng_bit_generator_state" in resume_state:
+            np_rng.bit_generator.state = resume_state["np_rng_bit_generator_state"]
+        if "np_global_rng_state" in resume_state:
+            np.random.set_state(resume_state["np_global_rng_state"])
+        if "torch_rng_state" in resume_state:
+            torch.random.set_rng_state(resume_state["torch_rng_state"])
+        if torch.cuda.is_available() and resume_state.get("cuda_rng_state") is not None:
+            cuda_states = resume_state["cuda_rng_state"]
+            if len(cuda_states) == torch.cuda.device_count():
+                torch.cuda.set_rng_state_all(cuda_states)
+    else:
+        total_decay_steps = args.cosine_total_steps if args.cosine_total_steps > 0 else args.steps
+        warmup = max(1, total_decay_steps // 10)
+
     arange_seq = np.arange(seq_len + 1, dtype=np.int64)[None, :]
     _copy_stream = torch.cuda.Stream(device=device) if device.type == "cuda" else None
     _pinned_pretrain = (
@@ -1209,16 +1739,11 @@ def main() -> None:
     _slot_events: List[Optional[torch.cuda.Event]] = [None, None]
     _slot_idx = 0
 
-    total_decay_steps = args.cosine_total_steps if args.cosine_total_steps > 0 else args.steps
-    min_lr_ratio = max(0.0, min(1.0, float(args.lr_min_ratio)))
-
-    def lr_at(step: int) -> float:
-        g_step = resumed_step + step if args.cosine_total_steps > 0 else step
-        if step < warmup and (args.cosine_total_steps <= 0 or resumed_step == 0):
-            return args.lr * float(step + 1) / float(warmup)
-        w_offset = warmup if args.cosine_total_steps <= 0 else 0
-        denom = max(1, total_decay_steps - w_offset)
-        prog = min(1.0, max(0.0, float(g_step - w_offset) / float(denom)))
+    def lr_at(g_step: int) -> float:
+        if g_step < warmup:
+            return args.lr * float(g_step + 1) / float(warmup)
+        denom = max(1, total_decay_steps - warmup)
+        prog = min(1.0, max(0.0, float(g_step - warmup) / float(denom)))
         return args.lr * (min_lr_ratio + (1.0 - min_lr_ratio) * 0.5 * (1.0 + math.cos(math.pi * prog)))
 
     def sample_dpo_batch(
@@ -1233,10 +1758,13 @@ def main() -> None:
         ix = torch.as_tensor(active_rng.integers(0, cx.size(0), size=args.batch_size), dtype=torch.long)
         return cx[ix].to(device), cy[ix].to(device), rx[ix].to(device), ry[ix].to(device)
 
-    def compute_batch_loss(from_val: bool = False, batch_rng: Optional[np.random.Generator] = None) -> torch.Tensor:
+    def compute_batch_loss(
+        from_val: bool = False, batch_rng: Optional[np.random.Generator] = None
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
         if args.mode == "dpo":
             assert ref_model is not None
             cx, cy, rx, ry = sample_dpo_batch(from_val=from_val, batch_rng=batch_rng)
+            ans_toks = (cy != BPE_PAD_ID).sum() + (ry != BPE_PAD_ID).sum()
             with torch.no_grad():
                 if use_amp:
                     with torch.amp.autocast("cuda", dtype=amp_dtype):
@@ -1253,23 +1781,26 @@ def main() -> None:
                 pi_c = _sequence_logprobs(model(cx), cy)
                 pi_r = _sequence_logprobs(model(rx), ry)
             logits_diff = (pi_c - ref_c) - (pi_r - ref_r)
-            return -F.logsigmoid(float(args.dpo_beta) * logits_diff).mean()
+            return -F.logsigmoid(float(args.dpo_beta) * logits_diff).mean(), ans_toks
 
         xb, yb = sample_batch(from_val=from_val, batch_rng=batch_rng)
+        ans_toks = (yb != BPE_PAD_ID).sum()
         if use_amp:
             with torch.amp.autocast("cuda", dtype=amp_dtype):
                 logits = model(xb)
-                return F.cross_entropy(
+                loss = F.cross_entropy(
                     logits.view(-1, int(cfg["vocab_size"])),
                     yb.reshape(-1),
                     ignore_index=BPE_PAD_ID,
                 )
+            return loss, ans_toks
         logits = model(xb)
-        return F.cross_entropy(
+        loss = F.cross_entropy(
             logits.view(-1, int(cfg["vocab_size"])),
             yb.reshape(-1),
             ignore_index=BPE_PAD_ID,
         )
+        return loss, ans_toks
 
     def sample_batch(
         from_val: bool = False, batch_rng: Optional[np.random.Generator] = None
@@ -1346,7 +1877,7 @@ def main() -> None:
         tot = 0.0
         n_b = max(1, args.eval_batches)
         for _ in range(n_b):
-            loss = compute_batch_loss(from_val=True, batch_rng=val_rng)
+            loss, _ = compute_batch_loss(from_val=True, batch_rng=val_rng)
             tot += float(loss.item())
         model.train()
         return tot / float(n_b)
@@ -1356,6 +1887,43 @@ def main() -> None:
     history_path = out_path.with_suffix(".history.jsonl")
     if not args.resume and history_path.exists():
         history_path.unlink()
+
+    def save_checkpoint_and_state(step_num: int) -> None:
+        save_allstats_safetensors(
+            out_path,
+            raw_model,
+            step_num,
+            args.seed,
+            tokenizer_sha256=tokenizer.sha256,
+            stage_mode=args.mode,
+        )
+        state_payload: Dict[str, object] = {
+            "optimizer_state_dict": optimizer.state_dict(),
+            "scaler_state_dict": scaler.state_dict() if use_grad_scaler else None,
+            "scheduler_step": step_num,
+            "warmup_steps": warmup,
+            "cosine_total_steps": total_decay_steps,
+            "base_lr": float(args.lr),
+            "lr_min_ratio": min_lr_ratio,
+            "py_rng_state": random.getstate(),
+            "np_rng_bit_generator_state": np_rng.bit_generator.state,
+            "np_global_rng_state": np.random.get_state(),
+            "torch_rng_state": torch.random.get_rng_state(),
+            "cuda_rng_state": torch.cuda.get_rng_state_all() if torch.cuda.is_available() else None,
+            "tokenizer_sha256": tokenizer.sha256,
+            "vocab_size": tokenizer.vocab_size,
+            "stage_mode": args.mode,
+            "family": args.family,
+            "seq_len": seq_len,
+            "seed": args.seed,
+        }
+        if ref_model is not None:
+            state_payload["ref_source"] = ref_source
+            state_payload["ref_model_state_dict"] = {
+                k: v.detach().cpu() for k, v in ref_model.state_dict().items()
+            }
+        save_train_state(train_state_path_for(out_path), state_payload)
+
     model.train()
     t0 = time.perf_counter()
     t_steady: Optional[float] = None
@@ -1369,19 +1937,22 @@ def main() -> None:
         print("  [Compile] Step 1 akan melakukan kompilasi Triton (~15-30 detik)...", flush=True)
     with history_path.open("a", encoding="utf-8") as hist_f:
         for step in range(args.steps):
-            lr = lr_at(step)
+            g_step = resumed_step + step
+            lr = lr_at(g_step)
             for pg in optimizer.param_groups:
                 pg["lr"] = lr
             optimizer.zero_grad(set_to_none=True)
             accum_loss_t = torch.zeros((), dtype=torch.float32, device=device)
+            step_ans_t = torch.zeros((), dtype=torch.long, device=device)
             for _ in range(args.grad_accum):
-                loss = compute_batch_loss(from_val=False)
+                loss, mb_ans_t = compute_batch_loss(from_val=False)
                 scaled_loss = loss / args.grad_accum
                 if use_grad_scaler:
                     scaler.scale(scaled_loss).backward()
                 else:
                     scaled_loss.backward()
                 accum_loss_t.add_(scaled_loss.detach())
+                step_ans_t.add_(mb_ans_t.detach())
             if use_grad_scaler:
                 scaler.unscale_(optimizer)
                 torch.nn.utils.clip_grad_norm_(raw_model.parameters(), 1.0)
@@ -1391,7 +1962,7 @@ def main() -> None:
                 torch.nn.utils.clip_grad_norm_(raw_model.parameters(), 1.0)
                 optimizer.step()
 
-            total_step = resumed_step + step + 1
+            total_step = g_step + 1
             do_eval = args.eval_every > 0 and (step + 1) % args.eval_every == 0
             do_save = args.save_every > 0 and (step + 1) % args.save_every == 0 and (step + 1) < args.steps
             do_log = step == 0 or (step + 1) % log_every == 0 or step + 1 == args.steps or do_eval
@@ -1417,10 +1988,12 @@ def main() -> None:
                 eta = max(0.0, (args.steps - done_steps) / max(steps_s, 1e-6))
                 pct = (100.0 * done_steps) / max(1, args.steps)
                 loss_val = float(accum_loss_t.item())
+                ans_tok_step = int(step_ans_t.item())
                 print(
                     f"  [Train] {fmt_bar(done_steps, args.steps)} {pct:5.1f}% "
                     f"({done_steps:,}/{args.steps:,}, total={total_step:,}) | "
-                    f"lr={lr:.6f} | loss={loss_val:.4f}{val_str} | {toks_s:.0f} tok/s | ETA {eta:.1f}s",
+                    f"lr={lr:.6f} | loss={loss_val:.4f}{val_str} | ans_tok={ans_tok_step:,} | "
+                    f"{toks_s:.0f} tok/s | ETA {eta:.1f}s",
                     flush=True,
                 )
                 hist_rec = {
@@ -1429,6 +2002,7 @@ def main() -> None:
                     "lr": round(lr, 8),
                     "train_loss": round(loss_val, 6),
                     "val_loss": round(vl, 6) if vl is not None else None,
+                    "ans_tok": ans_tok_step,
                     "tok_s": round(toks_s, 1),
                 }
                 hist_f.write(json.dumps(hist_rec) + "\n")
@@ -1437,12 +2011,12 @@ def main() -> None:
                 t_steady = time.perf_counter()
 
             if do_save:
-                save_allstats_safetensors(out_path, raw_model, total_step, args.seed)
+                save_checkpoint_and_state(total_step)
                 print(f"  [Save] checkpoint berkala step={total_step} -> {out_path}", flush=True)
 
     final_step = resumed_step + args.steps
     print(f"[Stage 4/4] Menyimpan checkpoint akhir step={final_step} -> {out_path}...", flush=True)
-    save_allstats_safetensors(out_path, raw_model, final_step, args.seed)
+    save_checkpoint_and_state(final_step)
     print(
         f"[Stage 4/4] Tersimpan: {out_path} ({out_path.stat().st_size:,} bytes)",
         flush=True,
