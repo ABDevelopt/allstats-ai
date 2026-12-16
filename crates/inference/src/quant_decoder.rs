@@ -342,10 +342,32 @@ impl QuantizedDecoder {
         let v = self.config.vocab_size;
         let mut last_logits = prefill_logits.data[(ids.len() - 1) * v..ids.len() * v].to_vec();
 
+        let rep_penalty = 1.15_f32;
         let mut gen_ids = Vec::new();
         for step in 0..max_new_tokens {
             if cache.seq_len() >= max_ctx {
                 break;
+            }
+            // Match PyTorch `generate()`: penalize tokens from the latest 128 context+generated tokens
+            // to curb multi-turn verbatim copying of earlier assistant replies.
+            let total_seen = ids.len() + gen_ids.len();
+            let start = total_seen.saturating_sub(128);
+            let mut seen_toks: Vec<usize> = ids
+                .iter()
+                .chain(gen_ids.iter())
+                .skip(start)
+                .copied()
+                .collect();
+            seen_toks.sort_unstable();
+            seen_toks.dedup();
+            for tok_id in seen_toks {
+                if let Some(val) = last_logits.get_mut(tok_id) {
+                    *val = if *val > 0.0 {
+                        *val / rep_penalty
+                    } else {
+                        *val * rep_penalty
+                    };
+                }
             }
             let next_id = sample_next_token(
                 &mut last_logits,

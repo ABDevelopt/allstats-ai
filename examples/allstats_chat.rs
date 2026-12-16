@@ -45,19 +45,26 @@ struct GenConfig {
 }
 
 fn load_full_corpus() -> Vec<OntologyRecord> {
+    let base_dir = [
+        "data/processed/allstats_v0.3",
+        "data/processed/allstats_v0.2",
+        "data/processed/allstats_v0.1",
+    ]
+    .into_iter()
+    .find(|d| Path::new(d).join("train.jsonl").exists())
+    .unwrap_or("data/processed/allstats_v0.1");
+
     let mut all = Vec::new();
-    for path in [
-        "data/processed/allstats_v0.1/train.jsonl",
-        "data/processed/allstats_v0.1/validation.jsonl",
-        "data/processed/allstats_v0.1/test.jsonl",
-    ] {
-        let p = Path::new(path);
+    for file in ["train.jsonl", "validation.jsonl", "test.jsonl"] {
+        let p = Path::new(base_dir).join(file);
         if p.exists() {
-            all.extend(load_jsonl(p).expect("valid processed jsonl"));
+            all.extend(load_jsonl(&p).expect("valid processed jsonl"));
         }
     }
     if all.is_empty() {
-        eprintln!("Error: no processed corpus found under data/processed/allstats_v0.1/. Run build_corpus first.");
+        eprintln!(
+            "Error: no processed corpus found under data/processed/. Run build_corpus first."
+        );
         std::process::exit(1);
     }
     all
@@ -256,7 +263,9 @@ fn main() {
             std::process::exit(1);
         });
         let chosen_bpe = bpe_override.clone().unwrap_or_else(|| {
-            if Path::new("checkpoints/bpe_v0.2.json").exists() {
+            if Path::new("checkpoints/bpe_v0.3_code.json").exists() {
+                "checkpoints/bpe_v0.3_code.json".to_string()
+            } else if Path::new("checkpoints/bpe_v0.2.json").exists() {
                 "checkpoints/bpe_v0.2.json".to_string()
             } else {
                 "checkpoints/bpe_v0.1.json".to_string()
@@ -286,6 +295,10 @@ fn main() {
 
     let engine = StatisticalRagEngine::new(&bm25, dense_bundle.as_ref().map(|(e, t)| (e, t)), 2026);
     let mut session = ChatSession::new();
+    if gen_bundle.is_some() {
+        session.history[0].content =
+            "Anda adalah Allstats AI, asisten statistik resmi Indonesia.".to_string();
+    }
     if init_scheme.is_some() {
         session.set_scheme_filter(init_scheme.clone());
     }

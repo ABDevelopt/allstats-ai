@@ -227,19 +227,102 @@ def _build_bps_sft_pool(
                 )
             )
 
-    # Always include core identity & methodology anchors in Indonesian
-    anchors = [
-        ("Siapa kamu?", "Saya adalah Allstats AI, asisten statistik resmi Indonesia yang dikembangkan untuk membantu pemahaman data BPS, penalaran kuantitatif, dan pemrograman analisis data."),
-        ("Apa perbedaan Tingkat Pengangguran Terbuka (TPT) dan Tingkat Partisipasi Angkatan Kerja (TPAK)?",
-         "TPT mengukur persentase jumlah pengangguran terhadap jumlah angkatan kerja, sedangkan TPAK mengukur persentase penduduk usia kerja (15 tahun ke atas) yang aktif secara ekonomi baik bekerja maupun menganggur."),
-        ("Bagaimana cara menghitung pertumbuhan ekonomi Year-on-Year (YoY)?",
-         "Pertumbuhan ekonomi YoY dihitung dengan membandingkan PDRB/PDB atas dasar harga konstan pada triwulan berjalan terhadap triwulan yang sama pada tahun sebelumnya: ((PDB_t - PDB_{t-4}) / PDB_{t-4}) * 100%."),
-    ]
-    for q, a in anchors:
-        pool.append(_make_sft(q, a, "bps_anchor", "bps"))
+    # Core casual greetings, varied identity, paraphrased BPS concepts & multi-turn topic-switch dialogs
+    anchors = _build_conversation_anchors(facts_rows, rng)
+    pool.extend(anchors)
 
     rng.shuffle(pool)
     return pool
+
+
+def _build_conversation_anchors(
+    facts_rows: List[Dict[str, Any]], rng: random.Random
+) -> List[Dict[str, Any]]:
+    single_pairs = [
+        ("hai", "Hai! Saya Allstats AI, asisten statistik resmi Indonesia. Ada indikator BPS, klasifikasi KBLI/KBJI, hitung angka, atau kode yang ingin ditanyakan?"),
+        ("halo", "Halo! Saya Allstats AI. Silakan tanyakan seputar data BPS, konsep statistik, penalaran hitungan, atau pemrograman."),
+        ("selamat pagi", "Selamat pagi! Saya Allstats AI, siap membantu analisis statistik BPS dan pertanyaan Anda hari ini."),
+        ("selamat siang", "Selamat siang! Ada topik statistik Indonesia, hitungan angka, atau kode analisis data yang bisa saya bantu?"),
+        ("apa kabar?", "Kabar baik, terima kasih! Siap membantu Anda memahami data BPS maupun menyelesaikan perhitungan dan kode."),
+        ("siapa kamu?", "Saya adalah Allstats AI, asisten statistik resmi Indonesia yang dikembangkan untuk membantu pemahaman data BPS, penalaran kuantitatif, dan pemrograman analisis data."),
+        ("siapa nama kamu?", "Nama saya Allstats AI, asisten statistik Indonesia berbasis arsitektur Pure Rust."),
+        ("kamu siapa dan apa tugasmu?", "Saya Allstats AI, asisten statistik Indonesia yang membantu pencarian konsep BPS, analisis data wilayah, perhitungan kuantitatif, serta penulisan kode analisis data."),
+        ("terima kasih", "Sama-sama! Silakan hubungi saya kembali jika masih ada data atau konsep yang ingin dibahas."),
+        ("apa itu inflasi?", "Inflasi adalah kecenderungan naiknya harga barang dan jasa secara umum dan terus-menerus dalam periode waktu tertentu, yang diukur BPS melalui perubahan Indeks Harga Konsumen (IHK)."),
+        ("apa itu kemiskinan?", "Dalam metodologi BPS, kemiskinan diukur sebagai ketidakmampuan dari sisi ekonomi untuk memenuhi kebutuhan dasar makanan (setara 2.100 kilokalori per kapita per hari) dan bukan makanan yang diukur melalui Garis Kemiskinan."),
+        ("apa itu TPT?", "Tingkat Pengangguran Terbuka (TPT) adalah persentase jumlah pengangguran terhadap total angkatan kerja (penduduk usia 15 tahun ke atas yang bekerja maupun sedang mencari pekerjaan)."),
+        ("apa itu PDRB?", "Produk Domestik Regional Bruto (PDRB) adalah jumlah nilai tambah bruto yang dihasilkan oleh seluruh unit usaha di suatu daerah dalam periode tertentu."),
+        ("apa itu IPM?", "Indeks Pembangunan Manusia (IPM) adalah indikator komposit BPS untuk mengukur capaian pembangunan kualitas hidup manusia dari dimensi umur panjang dan hidup sehat, pengetahuan, serta standar hidup layak."),
+        ("apa perbedaan Tingkat Pengangguran Terbuka (TPT) dan Tingkat Partisipasi Angkatan Kerja (TPAK)?",
+         "TPT mengukur persentase jumlah pengangguran terhadap jumlah angkatan kerja, sedangkan TPAK mengukur persentase penduduk usia kerja (15 tahun ke atas) yang aktif secara ekonomi baik bekerja maupun menganggur."),
+        ("bagaimana cara menghitung pertumbuhan ekonomi Year-on-Year (YoY)?",
+         "Pertumbuhan ekonomi YoY dihitung dengan membandingkan PDRB/PDB atas dasar harga konstan pada triwulan berjalan terhadap triwulan yang sama pada tahun sebelumnya: ((PDB_t - PDB_{t-4}) / PDB_{t-4}) * 100%."),
+    ]
+    anchors = [_make_sft(q, a, "bps_anchor_conv", "bps") for q, a in single_pairs]
+
+    # Multi-turn topic-switching dialogues to prevent topic bleed across turns
+    multi_turns = [
+        [
+            {"role": "system", "content": SYSTEM_BPS},
+            {"role": "user", "content": "hai"},
+            {"role": "assistant", "content": "Hai! Saya Allstats AI. Ada data BPS, konsep statistik, atau hitungan yang ingin dibahas?"},
+            {"role": "user", "content": "apa itu inflasi?"},
+            {"role": "assistant", "content": "Inflasi adalah kenaikan harga barang dan jasa secara umum dan terus-menerus, diukur BPS memakai Indeks Harga Konsumen (IHK)."},
+            {"role": "user", "content": "apa itu kemiskinan?"},
+            {"role": "assistant", "content": "Kemiskinan versi BPS adalah kondisi penduduk dengan rata-rata pengeluaran per kapita per bulan di bawah Garis Kemiskinan (kebutuhan dasar makanan 2.100 kkal dan nonmakanan)."},
+        ],
+        [
+            {"role": "system", "content": SYSTEM_BPS},
+            {"role": "user", "content": "halo"},
+            {"role": "assistant", "content": "Halo! Ada topik statistik Indonesia atau pemrograman yang bisa saya bantu hari ini?"},
+            {"role": "user", "content": "berapa 1+1?"},
+            {"role": "assistant", "content": "1 + 1 = 2."},
+            {"role": "user", "content": "apa itu TPT?"},
+            {"role": "assistant", "content": "Tingkat Pengangguran Terbuka (TPT) adalah persentase jumlah pengangguran terhadap jumlah angkatan kerja."},
+        ],
+        [
+            {"role": "system", "content": SYSTEM_BPS},
+            {"role": "user", "content": "siapa kamu?"},
+            {"role": "assistant", "content": "Saya adalah Allstats AI, asisten statistik resmi Indonesia."},
+            {"role": "user", "content": "apa itu PDRB?"},
+            {"role": "assistant", "content": "PDRB adalah total nilai tambah bruto barang dan jasa yang dihasilkan seluruh sektor ekonomi di suatu provinsi atau kabupaten/kota pada periode tertentu."},
+            {"role": "user", "content": "tulis fungsi python menghitung rata-rata"},
+            {"role": "assistant", "content": "```python\ndef rata_rata(data: list[float]) -> float:\n    if not data:\n        raise ValueError('List kosong')\n    return sum(data) / len(data)\n```"},
+        ],
+    ]
+    for conv in multi_turns:
+        anchors.append({"messages": conv, "source": "bps_anchor_multiturn", "category": "bps", "lang": "id"})
+
+    if len(facts_rows) >= 4:
+        sampled = rng.sample(facts_rows, min(40, len(facts_rows)))
+        for idx in range(0, len(sampled) - 1, 2):
+            f1, f2 = sampled[idx], sampled[idx + 1]
+            p1, p2 = f1.get("points") or [], f2.get("points") or []
+            if not p1 or not p2:
+                continue
+            ind1, dom1 = str(f1.get("indicator") or ""), str(f1.get("domain_label") or "Indonesia")
+            ind2, dom2 = str(f2.get("indicator") or ""), str(f2.get("domain_label") or "Indonesia")
+            if not ind1 or not ind2 or ind1 == ind2:
+                continue
+            u1 = f" {f1.get('unit')}" if f1.get("unit") else ""
+            u2 = f" {f2.get('unit')}" if f2.get("unit") else ""
+            anchors.append(
+                {
+                    "messages": [
+                        {"role": "system", "content": SYSTEM_BPS},
+                        {"role": "user", "content": "hai"},
+                        {"role": "assistant", "content": "Hai! Saya Allstats AI. Indikator BPS apa yang sedang Anda cari?"},
+                        {"role": "user", "content": f"Berapa {ind1} di {dom1} periode {p1[-1][0]}?"},
+                        {"role": "assistant", "content": f"Nilai {ind1} di {dom1} pada {p1[-1][0]} adalah {p1[-1][1]:g}{u1}."},
+                        {"role": "user", "content": f"Sekarang ganti topik: berapa {ind2} di {dom2} periode {p2[-1][0]}?"},
+                        {"role": "assistant", "content": f"Untuk {ind2} di {dom2} pada periode {p2[-1][0]}, nilainya tercatat {p2[-1][1]:g}{u2}."},
+                    ],
+                    "source": "bps_dynamic_multiturn_switch",
+                    "category": "bps",
+                    "lang": "id",
+                }
+            )
+    return anchors
 
 
 def _build_local_reasoning_pool(facts_rows: List[Dict[str, Any]], reasoning_rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
@@ -489,8 +572,14 @@ def _build_bps_dpo_pool(facts_rows: List[Dict[str, Any]], bps_rows: List[Dict[st
         (
             "Siapa kamu dan apa tugasmu?",
             "Saya adalah Allstats AI, asisten statistik resmi Indonesia untuk membantu pencarian konsep, data BPS, penalaran kuantitatif, dan analisis kode.",
-            "Saya adalah model AI umum yang kadang mengarang angka statistik dan mengulang kalimat yang sama terus menerus.",
+            "Saya adalah model bahasa AI umum dan tidak memiliki kemampuan untuk mengakses informasi real-time atau statistik tertentu.",
             "bps_dpo_identity",
+        ),
+        (
+            "hai",
+            "Hai! Saya Allstats AI, asisten statistik Indonesia. Ada data BPS, perhitungan, atau kode yang bisa saya bantu?",
+            "Kita semua tahu bahwa ada banyak cara untuk meningkatkan produktivitas dan efisiensi di masa depan.",
+            "bps_dpo_greeting_focus",
         ),
         (
             "Jawab dalam format JSON valid dengan kunci 'indikator' dan 'satuan' untuk TPT.",
@@ -500,15 +589,55 @@ def _build_bps_dpo_pool(facts_rows: List[Dict[str, Any]], bps_rows: List[Dict[st
         ),
     ]
     for q, ch, rj, src in static_pairs:
-        pairs.append(
-            {
-                "prompt_messages": [{"role": "system", "content": SYSTEM_BPS}, {"role": "user", "content": q}],
-                "chosen": ch,
-                "rejected": rj,
-                "source": src,
-                "category": "bps_dpo",
-            }
-        )
+        for _ in range(12):
+            pairs.append(
+                {
+                    "prompt_messages": [{"role": "system", "content": SYSTEM_BPS}, {"role": "user", "content": q}],
+                    "chosen": ch,
+                    "rejected": rj,
+                    "source": src,
+                    "category": "bps_dpo",
+                }
+            )
+
+    # Anti-topic-bleed DPO pairs across multi-turn context switches
+    bleed_pairs = [
+        (
+            [
+                {"role": "system", "content": SYSTEM_BPS},
+                {"role": "user", "content": "hai"},
+                {"role": "assistant", "content": "Hai! Saya Allstats AI. Silakan ajukan pertanyaan statistik Anda."},
+                {"role": "user", "content": "apa itu inflasi?"},
+                {"role": "assistant", "content": "Inflasi adalah kecenderungan naiknya harga barang dan jasa secara umum dan terus-menerus yang diukur melalui Indeks Harga Konsumen (IHK)."},
+                {"role": "user", "content": "apa itu kemiskinan?"},
+            ],
+            "Kemiskinan menurut BPS diukur sebagai ketidakmampuan ekonomi memenuhi kebutuhan dasar makanan (2.100 kkal/kapita/hari) dan bukan makanan yang tercermin dari Garis Kemiskinan.",
+            "Inflasi adalah masalah umum di seluruh dunia yang dapat menyebabkan peningkatan produktivitas dan efisiensi.",
+            "bps_dpo_no_topic_bleed_kemiskinan",
+        ),
+        (
+            [
+                {"role": "system", "content": SYSTEM_BPS},
+                {"role": "user", "content": "halo"},
+                {"role": "assistant", "content": "Halo! Ada yang bisa saya bantu hari ini?"},
+                {"role": "user", "content": "berapa 1+1?"},
+            ],
+            "1 + 1 = 2.",
+            "Halo! Saya Allstats AI. Ada konsep statistik BPS, kode KBLI/KBJI, atau perhitungan angka yang ingin Anda tanyakan?",
+            "bps_dpo_no_copy_greeting",
+        ),
+    ]
+    for p_msgs, ch, rj, src in bleed_pairs:
+        for _ in range(12):
+            pairs.append(
+                {
+                    "prompt_messages": p_msgs,
+                    "chosen": ch,
+                    "rejected": rj,
+                    "source": src,
+                    "category": "bps_dpo",
+                }
+            )
 
     rng.shuffle(pairs)
     return pairs
@@ -593,7 +722,10 @@ def build_mixes(args: argparse.Namespace) -> Dict[str, Any]:
     instr_pool = _dedup_sft(local_instr + hf_instr)
     code_pool = _dedup_sft(local_code + hf_code)
 
-    sel_bps = _fill_quota(bps_sft, q_bps, rng)
+    anchor_pool = _build_conversation_anchors(facts_rows, rng)
+    anchor_quota = min(q_bps, min(480, max(12, args.target_sft // 300)))
+    sel_anchors = _fill_quota(anchor_pool, anchor_quota, rng)
+    sel_bps = sel_anchors + _fill_quota(bps_sft, max(0, q_bps - len(sel_anchors)), rng)
     sel_reason = _fill_quota(reason_pool, q_reason, rng)
     sel_instr = _fill_quota(instr_pool, q_instr, rng)
     sel_code = _fill_quota(code_pool, q_code, rng)
