@@ -267,16 +267,158 @@ def _process_pdf_job(
     return out
 
 
+def load_key_from_env_file(env_path: Path, var_name: str = "BPS_API_KEY") -> str:
+    if not env_path.exists() or not env_path.is_file():
+        return ""
+    for line in env_path.read_text(encoding="utf-8-sig", errors="ignore").splitlines():
+        s = line.strip().lstrip("\ufeff")
+        if not s or s.startswith("#") or "=" not in s:
+            continue
+        k, v = s.split("=", 1)
+        if k.strip() == var_name:
+            return v.strip().strip('"').strip("'")
+    return ""
+
+
+def discover_province_domains(api_key: str) -> Dict[str, str]:
+    url = f"{BASE_URL}/domain/type/prov/key/{api_key}/"
+    res = fetch_json(url, timeout=20, retries=2)
+    found: Dict[str, str] = {}
+    if res and isinstance(res.get("data"), list) and len(res["data"]) >= 2:
+        for item in res["data"][1]:
+            did = str(item.get("domain_id") or "").strip().zfill(4)
+            dname = clean_html_text(item.get("domain_name"))
+            if did:
+                found[did] = dname or f"Domain {did}"
+    return found
+
+
+def verbalize_dynamic_table(
+    dom: str, dom_label: str, var_meta: Dict[str, Any], payload: Dict[str, Any]
+) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+    """Converts BPS Query Builder composite-key payload into clean Indonesian prose + numeric facts."""
+    var_info = payload.get("var") or [var_meta]
+    v0 = var_info[0] if isinstance(var_info, list) and var_info else var_meta
+    var_id = str(v0.get("val") or var_meta.get("var_id") or "").strip()
+    title = clean_html_text(v0.get("label") or var_meta.get("title"))
+    unit = clean_html_text(v0.get("unit") or var_meta.get("unit"))
+    subj = clean_html_text(v0.get("subj") or var_meta.get("sub_name") or "Statistik Resmi BPS")
+    if not var_id or not title:
+        return [], []
+
+    vervars = payload.get("vervar") or []
+    turvars = payload.get("turvar") or [{"val": 0, "label": ""}]
+    tahuns = payload.get("tahun") or []
+    turtahuns = payload.get("turtahun") or [{"val": 0, "label": ""}]
+    datacontent = payload.get("datacontent") or {}
+    if not isinstance(datacontent, dict) or not datacontent:
+        return [], []
+
+    # Sort years chronologically when numeric labels are present
+    def _yr_key(t: Dict[str, Any]) -> Tuple[int, str]:
+        lbl = str(t.get("label") or "")
+        return (int(lbl), lbl) if lbl.isdigit() else (0, lbl)
+
+    tahuns_sorted = sorted(tahuns, key=_yr_key)[-6:]
+    prose_recs: List[Dict[str, Any]] = []
+    num_facts: List[Dict[str, Any]] = []
+
+    for vv in vervars[:20]:
+        vv_id = str(vv.get("val") or "")
+        vv_lbl = clean_html_text(vv.get("label")) or dom_label
+        for tv in turvars[:4]:
+            tv_id = str(tv.get("val") or "0")
+            tv_lbl = clean_html_text(tv.get("label"))
+            if tv_lbl.lower() in ("tidak ada", "none", "-"):
+                tv_lbl = ""
+            pts: List[Tuple[str, float]] = []
+            for th in tahuns_sorted:
+                th_id = str(th.get("val") or "")
+                th_lbl = clean_html_text(th.get("label"))
+                for tt in turtahuns[:4]:
+                    tt_id = str(tt.get("val") or "0")
+                    tt_lbl = clean_html_text(tt.get("label"))
+                    if tt_lbl.lower() in ("tahun", "tidak ada", "-"):
+                        tt_lbl = ""
+                    ckey = f"{vv_id}{var_id}{tv_id}{th_id}{tt_id}"
+                    if ckey not in datacontent or datacontent[ckey] is None:
+                        continue
+                    try:
+                        val_f = float(datacontent[ckey])
+                    except (TypeError, ValueError):
+                        continue
+                    period_lbl = f"{tt_lbl} {th_lbl}".strip() if tt_lbl else th_lbl
+                    pts.append((period_lbl, val_f))
+
+            if len(pts) < 2:
+                continue
+            unit_txt = f" {unit}" if unit else ""
+            cat_txt = f" kategori {tv_lbl}" if tv_lbl else ""
+            series_desc = ", ".join(f"periode {p} sebesar {v:g}{unit_txt}" for p, v in pts[-5:])
+            p_prev, v_prev = pts[-2]
+            p_last, v_last = pts[-1]
+            diff = v_last - v_prev
+            trend_txt = (
+                f"Terjadi perubahan dari {p_prev} ({v_prev:g}{unit_txt}) ke {p_last} ({v_last:g}{unit_txt}) "
+                f"sebesar {diff:+g}{unit_txt}"
+            )
+            if abs(v_prev) > 1e-9:
+                pct = (diff / abs(v_prev)) * 100.0
+                trend_txt += f" (atau {pct:+.2f} persen)"
+            trend_txt += "."
+
+            body = (
+                f"Data Statistik Resmi BPS {dom_label} ({subj}) untuk indikator {title}{cat_txt} "
+                f"pada {vv_lbl} mencatat: {series_desc}. {trend_txt}"
+            )
+            doc_id = f"bps_dyn:{dom}:{var_id}:{vv_id}:{tv_id}"
+            fam_id = f"dyn:{dom}:{var_id}:{vv_id}"
+            prose_recs.append(
+                make_record(
+                    document_id=doc_id,
+                    family_id=fam_id,
+                    text=body,
+                    topic="data_dinamis_bps",
+                    scheme="bps_dinamis",
+                    domain=dom,
+                    source=f"BPS Tabel Dinamis ({dom_label})",
+                    source_url=None,
+                    indicator=title[:120],
+                    reference_period=extract_year(p_last),
+                    unit=unit or None,
+                    code=var_id,
+                )
+            )
+            num_facts.append(
+                {
+                    "document_id": doc_id,
+                    "domain_label": dom_label,
+                    "subject": subj,
+                    "indicator": title,
+                    "entity": vv_lbl,
+                    "category": tv_lbl,
+                    "unit": unit,
+                    "points": pts[-5:],
+                }
+            )
+    return prose_recs, num_facts
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(
-        description="Acquire Indonesian BPS BRS, Publications, Indicators, News, Glossary & PDFs"
+        description="Acquire Indonesian BPS BRS, Publications, Indicators, Static/Dynamic Tables, News, Glossary & PDFs"
     )
     parser.add_argument("--api-key", default=os.getenv("BPS_API_KEY", ""))
+    parser.add_argument("--env-file", default="", help="Optional .env file containing BPS_API_KEY (never logged)")
     parser.add_argument("--domains", default="0000,6400,6409")
+    parser.add_argument("--all-provinces", action="store_true", help="Auto-discover all BPS provinces + 0000 + 6409")
+    parser.add_argument("--preset-v3", action="store_true", help="Massive v0.3 preset (38 provinces, static/dynamic tables, 450 PDFs)")
     parser.add_argument("--brs-pages", type=int, default=5)
     parser.add_argument("--pub-pages", type=int, default=5)
     parser.add_argument("--ind-pages", type=int, default=3)
     parser.add_argument("--news-pages", type=int, default=4)
+    parser.add_argument("--statictable-pages", type=int, default=0)
+    parser.add_argument("--dyn-vars", type=int, default=0, help="Dynamic Query Builder variables to verbalize per domain")
     parser.add_argument("--glosarium-pages", type=int, default=10)
     parser.add_argument("--extract-pdf", action="store_true")
     parser.add_argument("--max-pdfs", type=int, default=12)
@@ -284,30 +426,58 @@ def main() -> None:
     parser.add_argument("--pdf-workers", type=int, default=4)
     parser.add_argument("--delay", type=float, default=0.08)
     parser.add_argument("--out", type=Path, default=Path("data/raw/bps_webapi"))
+    parser.add_argument("--dyn-out", type=Path, default=Path("data/raw/bps_dynamic_verbalized"))
     args = parser.parse_args()
 
     api_key = args.api_key.strip()
+    if not api_key and args.env_file:
+        api_key = load_key_from_env_file(Path(args.env_file)).strip()
     if not api_key:
-        raise SystemExit("Error: BPS_API_KEY tidak ditemukan. Set $env:BPS_API_KEY atau --api-key.")
+        raise SystemExit("Error: BPS_API_KEY tidak ditemukan. Set $env:BPS_API_KEY, --api-key, atau --env-file.")
+
+    if args.preset_v3:
+        args.all_provinces = True
+        args.brs_pages = max(args.brs_pages, 10)
+        args.pub_pages = max(args.pub_pages, 10)
+        args.ind_pages = max(args.ind_pages, 4)
+        args.news_pages = max(args.news_pages, 4)
+        args.statictable_pages = max(args.statictable_pages, 4)
+        args.dyn_vars = max(args.dyn_vars, 8)
+        args.glosarium_pages = max(args.glosarium_pages, 15)
+        args.extract_pdf = True
+        args.max_pdfs = max(args.max_pdfs, 320)
+        args.max_pages_per_pdf = max(args.max_pages_per_pdf, 40)
+        args.pdf_workers = max(args.pdf_workers, 6)
+        args.delay = min(args.delay, 0.05)
 
     domains = [
         d.strip().zfill(4) if d.strip().isdigit() else d.strip()
         for d in args.domains.split(",")
         if d.strip()
     ]
+    if args.all_provinces:
+        prov_map = discover_province_domains(api_key)
+        if prov_map:
+            DOMAIN_NAMES.update(prov_map)
+            merged = ["0000"] + sorted(k for k in prov_map if k != "0000") + ["6409"]
+            seen_d = set()
+            domains = [d for d in merged if not (d in seen_d or seen_d.add(d))]
+
     args.out.mkdir(parents=True, exist_ok=True)
     records_path = args.out / "records.jsonl"
     manifest_path = args.out / "source_manifest.json"
 
     records: List[Dict[str, Any]] = []
+    dyn_records: List[Dict[str, Any]] = []
+    dyn_facts: List[Dict[str, Any]] = []
     brs_pdfs: List[Tuple[str, str, str, str, str, Optional[str], str]] = []
     pub_pdfs: List[Tuple[str, str, str, str, str, Optional[str], str]] = []
     seen_ids: set[str] = set()
 
     print(
         f"=== BPS Web API Acquisition (domains={len(domains)}, brs_pages={args.brs_pages}, "
-        f"pub_pages={args.pub_pages}, ind_pages={args.ind_pages}, news_pages={args.news_pages}, "
-        f"glosarium_pages={args.glosarium_pages}, extract_pdf={args.extract_pdf}) ===",
+        f"pub_pages={args.pub_pages}, statictable={args.statictable_pages}, dyn_vars={args.dyn_vars}, "
+        f"extract_pdf={args.extract_pdf}, max_pdfs={args.max_pdfs}) ===",
         flush=True,
     )
 
@@ -610,6 +780,104 @@ def main() -> None:
             print_prog("[Glosarium]", page, max_g_pages, t_glos, f"recs={len(records)}")
             time.sleep(args.delay)
 
+    # 5B. Tabel Statis (`statictable`)
+    if args.statictable_pages > 0:
+        t_st = time.perf_counter()
+        total_st = len(domains) * args.statictable_pages
+        st_step = 0
+        for dom in domains:
+            dom_label = DOMAIN_NAMES.get(dom, f"Domain {dom}")
+            max_pages = args.statictable_pages
+            for page in range(1, args.statictable_pages + 1):
+                if page <= max_pages:
+                    url = f"{BASE_URL}/list/model/statictable/domain/{dom}/lang/ind/page/{page}/key/{api_key}/"
+                    res = fetch_json(url)
+                    if res and isinstance(res.get("data"), list) and len(res["data"]) >= 2:
+                        if isinstance(res["data"][0], dict) and res["data"][0].get("pages"):
+                            max_pages = min(args.statictable_pages, int(res["data"][0]["pages"]))
+                        for item in res["data"][1]:
+                            tid = str(item.get("table_id") or item.get("id") or "").strip()
+                            title = clean_html_text(item.get("title"))
+                            subj = clean_html_text(item.get("subj") or "Statistik Resmi BPS")
+                            upd = clean_html_text(item.get("updt_date") or item.get("cr_date"))
+                            if not tid or not title:
+                                continue
+                            year = extract_year(upd) or extract_year(title)
+                            body = (
+                                f"Tabel Statis BPS {dom_label} ({subj}): {title}"
+                                + (f" (Diperbarui: {upd})." if upd else ".")
+                            )
+                            doc_id = f"bps_st:{dom}:{tid}"
+                            if len(body) >= 35 and doc_id not in seen_ids:
+                                seen_ids.add(doc_id)
+                                records.append(
+                                    make_record(
+                                        document_id=doc_id,
+                                        family_id=f"st:{dom}:{tid}",
+                                        text=body,
+                                        topic="tabel_statis_bps",
+                                        scheme="bps_statictable",
+                                        domain=dom,
+                                        source=f"BPS Tabel Statis ({dom_label})",
+                                        source_url=None,
+                                        indicator=title[:120],
+                                        reference_period=year,
+                                        code=tid,
+                                    )
+                                )
+                st_step += 1
+                if st_step == 1 or st_step % 10 == 0 or st_step == total_st:
+                    print_prog("[Statictable]", st_step, total_st, t_st, f"recs={len(records)}")
+                time.sleep(args.delay)
+
+    # 5C. Data Dinamis Query Builder (Verbalized Prose + Structured Numeric Facts)
+    if args.dyn_vars > 0:
+        t_dyn = time.perf_counter()
+        seen_dyn: set[str] = set()
+        for d_idx, dom in enumerate(domains, 1):
+            dom_label = DOMAIN_NAMES.get(dom, f"Domain {dom}")
+            var_url = f"{BASE_URL}/list/model/var/domain/{dom}/lang/ind/page/1/key/{api_key}/"
+            vres = fetch_json(var_url)
+            var_list = vres["data"][1] if (vres and isinstance(vres.get("data"), list) and len(vres["data"]) >= 2) else []
+            for vitem in var_list[: args.dyn_vars]:
+                vid = str(vitem.get("var_id") or "").strip()
+                if not vid:
+                    continue
+                th_url = f"{BASE_URL}/list/model/th/domain/{dom}/var/{vid}/lang/ind/key/{api_key}/"
+                thres = fetch_json(th_url)
+                th_rows = thres["data"][1] if (thres and isinstance(thres.get("data"), list) and len(thres["data"]) >= 2) else []
+                th_sorted = sorted(th_rows, key=lambda x: str(x.get("th") or x.get("th_id") or ""))[-3:]
+                merged_payload: Optional[Dict[str, Any]] = None
+                for th_item in th_sorted:
+                    th_id = str(th_item.get("th_id") or "").strip()
+                    if not th_id:
+                        continue
+                    durl = f"{BASE_URL}/list/model/data/domain/{dom}/var/{vid}/th/{th_id}/lang/ind/key/{api_key}/"
+                    dres = fetch_json(durl)
+                    if isinstance(dres, dict) and isinstance(dres.get("datacontent"), dict) and dres["datacontent"]:
+                        if merged_payload is None:
+                            merged_payload = dict(dres)
+                            merged_payload["tahun"] = list(dres.get("tahun") or [])
+                            merged_payload["datacontent"] = dict(dres["datacontent"])
+                        else:
+                            seen_th = {str(t.get("val")) for t in merged_payload["tahun"]}
+                            for t in (dres.get("tahun") or []):
+                                if str(t.get("val")) not in seen_th:
+                                    merged_payload["tahun"].append(t)
+                                    seen_th.add(str(t.get("val")))
+                            merged_payload["datacontent"].update(dres["datacontent"])
+                    time.sleep(args.delay)
+                if merged_payload:
+                    p_recs, n_facts = verbalize_dynamic_table(dom, dom_label, vitem, merged_payload)
+                    for r in p_recs:
+                        if r["document_id"] not in seen_dyn:
+                            seen_dyn.add(r["document_id"])
+                            dyn_records.append(r)
+                    dyn_facts.extend(n_facts)
+                time.sleep(args.delay)
+            if d_idx == 1 or d_idx % 5 == 0 or d_idx == len(domains):
+                print_prog("[Dinamis]", d_idx, len(domains), t_dyn, f"dyn_recs={len(dyn_records)}")
+
     # 6. Parallel PDF full-text extraction (balanced across BRS & Publications)
     if args.extract_pdf and (brs_pdfs or pub_pdfs):
         interleaved: List[Tuple[str, str, str, str, str, Optional[str], str]] = []
@@ -641,31 +909,62 @@ def main() -> None:
                         "[PDF]", done_idx, len(chosen_pdfs), t_pdf, f"chunks={pdf_chunks_added}"
                     )
 
-    total_chars = 0
-    with records_path.open("w", encoding="utf-8", newline="\n") as out_f:
-        for rec in records:
-            out_f.write(json.dumps(rec, ensure_ascii=False) + "\n")
-            total_chars += len(rec["text"])
+    if records or not records_path.exists():
+        total_chars = 0
+        with records_path.open("w", encoding="utf-8", newline="\n") as out_f:
+            for rec in records:
+                out_f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+                total_chars += len(rec["text"])
 
-    sha = sha256_file(records_path)
-    manifest = {
-        "source_id": "bps_webapi",
-        "source_name": "BPS Web API v1 (BRS, Publikasi, Indikator Strategis, Berita, Glosarium & PDF Publik)",
-        "source_kind": "official_rest_api",
-        "download_date": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-        "version": "1.1.0",
-        "sha256": sha,
-        "license_status": "bps_open_data",
-        "source_url": "https://webapi.bps.go.id/documentation/",
-        "processing_status": "acquired",
-        "record_count": len(records),
-    }
-    manifest_path.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+        sha = sha256_file(records_path)
+        manifest = {
+            "source_id": "bps_webapi",
+            "source_name": "BPS Web API v1 (BRS, Publikasi, Indikator Strategis, Berita, Glosarium & PDF Publik)",
+            "source_kind": "official_rest_api",
+            "download_date": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "version": "1.1.0",
+            "sha256": sha,
+            "license_status": "bps_open_data",
+            "source_url": "https://webapi.bps.go.id/documentation/",
+            "processing_status": "acquired",
+            "record_count": len(records),
+        }
+        manifest_path.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
 
-    print(
-        f"Acquired bps_webapi: records={len(records):,}, chars={total_chars:,}, sha256={sha[:16]}... -> {records_path}",
-        flush=True,
-    )
+        print(
+            f"Acquired bps_webapi: records={len(records):,}, chars={total_chars:,}, sha256={sha[:16]}... -> {records_path}",
+            flush=True,
+        )
+
+    if dyn_records:
+        args.dyn_out.mkdir(parents=True, exist_ok=True)
+        dyn_rec_path = args.dyn_out / "records.jsonl"
+        dyn_facts_path = args.dyn_out / "structured_facts.jsonl"
+        dyn_man_path = args.dyn_out / "source_manifest.json"
+        with dyn_rec_path.open("w", encoding="utf-8", newline="\n") as df:
+            for r in dyn_records:
+                df.write(json.dumps(r, ensure_ascii=False) + "\n")
+        with dyn_facts_path.open("w", encoding="utf-8", newline="\n") as ff:
+            for fct in dyn_facts:
+                ff.write(json.dumps(fct, ensure_ascii=False) + "\n")
+        dyn_sha = sha256_file(dyn_rec_path)
+        dyn_man = {
+            "source_id": "bps_dynamic_verbalized",
+            "source_name": "BPS Query Builder Dynamic Data (Verbalized Indonesian Statistical Prose)",
+            "source_kind": "official_rest_api",
+            "download_date": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "version": "1.0.0",
+            "sha256": dyn_sha,
+            "license_status": "bps_open_data",
+            "source_url": "https://webapi.bps.go.id/documentation/",
+            "processing_status": "acquired",
+            "record_count": len(dyn_records),
+        }
+        dyn_man_path.write_text(json.dumps(dyn_man, indent=2), encoding="utf-8")
+        print(
+            f"Acquired bps_dynamic_verbalized: records={len(dyn_records):,}, facts={len(dyn_facts):,} -> {dyn_rec_path}",
+            flush=True,
+        )
 
 
 if __name__ == "__main__":

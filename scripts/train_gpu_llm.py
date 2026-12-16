@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import argparse
 from collections import Counter, defaultdict
+import copy
 import heapq
 import json
 import math
@@ -339,7 +340,8 @@ def train_bpe_to_json(
 class AllstatsBpeTokenizer:
     """Pure-Python loader/encoder for `checkpoints/bpe_v0.1.json` / `bpe_v0.2.json`."""
 
-    def __init__(self, json_path: Path) -> None:
+    def __init__(self, json_path: str | Path) -> None:
+        json_path = Path(json_path)
         self.source_path = json_path
         raw = json.loads(json_path.read_text(encoding="utf-8"))
         merges_raw = raw["merges"]
@@ -663,9 +665,9 @@ def save_allstats_safetensors(
 
 
 def load_allstats_safetensors_into(
-    path: Path, model: AllstatsTransformerDecoder
+    path: str | Path, model: AllstatsTransformerDecoder
 ) -> Dict[str, str]:
-    raw = path.read_bytes()
+    raw = Path(path).read_bytes()
     hlen = struct.unpack("<Q", raw[:8])[0]
     hdr = json.loads(raw[8 : 8 + hlen].decode("utf-8"))
     buf = raw[8 + hlen :]
@@ -910,16 +912,78 @@ def build_sft_pairs(
     return pairs
 
 
+def build_dpo_triples(
+    jsonl_path: Path,
+    tokenizer: AllstatsBpeTokenizer,
+    seq_len: int,
+    limit: int,
+    label: str = "DPO",
+) -> List[Tuple[List[int], List[int], List[int], List[int]]]:
+    total_docs = count_jsonl_lines(jsonl_path, limit)
+    log_every = max(1, min(1000, total_docs // 10)) if total_docs > 0 else 1000
+    t0 = time.perf_counter()
+    triples: List[Tuple[List[int], List[int], List[int], List[int]]] = []
+    seen = 0
+    with jsonl_path.open("r", encoding="utf-8") as f:
+        for line in f:
+            if limit > 0 and seen >= limit:
+                break
+            line = line.strip()
+            if not line:
+                continue
+            seen += 1
+            rec = json.loads(line)
+            p_msgs = rec.get("prompt_messages")
+            if not isinstance(p_msgs, list) or not p_msgs:
+                prompt_txt = str(rec.get("prompt") or "").strip()
+                if not prompt_txt:
+                    continue
+                p_msgs = [
+                    {"role": "system", "content": "Anda adalah Allstats AI, asisten statistik resmi Indonesia."},
+                    {"role": "user", "content": prompt_txt},
+                ]
+            chosen_txt = str(rec.get("chosen") or "").strip()
+            rejected_txt = str(rec.get("rejected") or "").strip()
+            if not chosen_txt or not rejected_txt:
+                continue
+            c_enc = _encode_chat_messages(p_msgs + [{"role": "assistant", "content": chosen_txt}], tokenizer, seq_len)
+            r_enc = _encode_chat_messages(p_msgs + [{"role": "assistant", "content": rejected_txt}], tokenizer, seq_len)
+            if c_enc is not None and r_enc is not None:
+                triples.append((c_enc[0], c_enc[1], r_enc[0], r_enc[1]))
+            if seen == 1 or seen % log_every == 0 or seen == total_docs:
+                dt = max(time.perf_counter() - t0, 1e-6)
+                rate = seen / dt
+                eta = max(0.0, (total_docs - seen) / max(rate, 1e-6))
+                pct = (100.0 * seen) / max(1, total_docs)
+                print(
+                    f"  [Encode {label}] {fmt_bar(seen, total_docs)} {pct:5.1f}% "
+                    f"({seen:,}/{total_docs:,} rows) | valid={len(triples):,} | "
+                    f"{rate:.0f} rows/s | ETA {eta:.1f}s",
+                    flush=True,
+                )
+    return triples
+
+
+def _sequence_logprobs(logits: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+    mask = y != BPE_PAD_ID
+    safe_y = torch.where(mask, y, 0)
+    logp = F.log_softmax(logits.float(), dim=-1)
+    tok_lp = torch.gather(logp, -1, safe_y.unsqueeze(-1)).squeeze(-1)
+    return (tok_lp * mask.float()).sum(dim=-1)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Allstats AI GPU LLM Scaling Trainer")
     parser.add_argument("--family", choices=list(LLM_PRESETS.keys()), default="micro")
-    parser.add_argument("--mode", choices=["pretrain", "sft"], default="pretrain")
+    parser.add_argument("--mode", choices=["pretrain", "sft", "dpo"], default="pretrain")
     parser.add_argument("--tokenizer", default="checkpoints/bpe_v0.1.json")
     parser.add_argument("--train-jsonl", default="data/processed/allstats_v0.1/train.jsonl")
     parser.add_argument("--val-jsonl", default="data/processed/allstats_v0.1/validation.jsonl")
     parser.add_argument("--train-bin", default="", help="Optional pre-built uint16/uint32 .bin token file for memmap pretraining")
     parser.add_argument("--val-bin", default="", help="Optional pre-built uint16/uint32 .bin validation token file")
     parser.add_argument("--sft-jsonl", default="", help="Optional JSONL with {\"messages\":...} for SFT")
+    parser.add_argument("--dpo-jsonl", default="", help="Optional JSONL with prompt_messages/chosen/rejected for DPO")
+    parser.add_argument("--dpo-beta", type=float, default=0.1, help="DPO temperature beta")
     parser.add_argument("--train-bpe-out", default="", help="If set, trains BPE JSON from --train-jsonl")
     parser.add_argument("--bpe-vocab", type=int, default=16384)
     parser.add_argument("--bpe-min-freq", type=int, default=2)
@@ -931,6 +995,8 @@ def main() -> None:
     parser.add_argument("--grad-accum", type=int, default=1)
     parser.add_argument("--seq-len", type=int, default=0)
     parser.add_argument("--lr", type=float, default=3e-4)
+    parser.add_argument("--lr-min-ratio", type=float, default=0.1, help="Min LR ratio at end of cosine schedule")
+    parser.add_argument("--cosine-total-steps", type=int, default=0, help="Optional global total steps for multi-run cosine decay")
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--max-docs", type=int, default=0, help="0 = load all docs")
     parser.add_argument("--resume", default="", help="Optional .safetensors checkpoint to resume")
@@ -982,6 +1048,14 @@ def main() -> None:
         meta = load_allstats_safetensors_into(Path(args.resume), raw_model)
         resumed_step = int(meta.get("step", "0"))
         print(f"Resumed weights from {args.resume} (previous step={resumed_step})")
+
+    ref_model: Optional[nn.Module] = None
+    if args.mode == "dpo":
+        ref_model = copy.deepcopy(raw_model).eval()
+        for p in ref_model.parameters():
+            p.requires_grad_(False)
+        if use_amp:
+            ref_model = ref_model.to(dtype=amp_dtype)
 
     model: nn.Module = raw_model
     compiled = False
@@ -1035,6 +1109,14 @@ def main() -> None:
     sft_train_y: Optional[torch.Tensor] = None
     sft_val_x: Optional[torch.Tensor] = None
     sft_val_y: Optional[torch.Tensor] = None
+    dpo_train_cx: Optional[torch.Tensor] = None
+    dpo_train_cy: Optional[torch.Tensor] = None
+    dpo_train_rx: Optional[torch.Tensor] = None
+    dpo_train_ry: Optional[torch.Tensor] = None
+    dpo_val_cx: Optional[torch.Tensor] = None
+    dpo_val_cy: Optional[torch.Tensor] = None
+    dpo_val_rx: Optional[torch.Tensor] = None
+    dpo_val_ry: Optional[torch.Tensor] = None
 
     if args.mode == "pretrain":
         if args.train_bin:
@@ -1058,7 +1140,7 @@ def main() -> None:
             + f" dalam {(time.perf_counter()-t_load):.2f}s",
             flush=True,
         )
-    else:
+    elif args.mode == "sft":
         sft_src = Path(args.sft_jsonl) if args.sft_jsonl else Path(args.train_jsonl)
         all_pairs = build_sft_pairs(sft_src, tokenizer, seq_len, doc_limit, label="SFT")
         if len(all_pairs) < 2:
@@ -1076,6 +1158,31 @@ def main() -> None:
         print(
             f"[Stage 2/4] Selesai: {len(sft_train):,} SFT train pairs"
             + (f", {len(sft_val):,} val pairs" if sft_val else "")
+            + f" dalam {(time.perf_counter()-t_load):.2f}s",
+            flush=True,
+        )
+    else:
+        dpo_src = Path(args.dpo_jsonl) if args.dpo_jsonl else Path(args.train_jsonl)
+        all_triples = build_dpo_triples(dpo_src, tokenizer, seq_len, doc_limit, label="DPO")
+        if len(all_triples) < 2:
+            raise RuntimeError("Not enough DPO preference pairs loaded")
+        rng_split = random.Random(args.seed)
+        rng_split.shuffle(all_triples)
+        val_n = min(64, max(1, len(all_triples) // 10)) if (args.eval_every > 0 and len(all_triples) >= 10) else 0
+        dpo_val = all_triples[:val_n]
+        dpo_train = all_triples[val_n:]
+        dpo_train_cx = torch.tensor([p[0] for p in dpo_train], dtype=torch.long)
+        dpo_train_cy = torch.tensor([p[1] for p in dpo_train], dtype=torch.long)
+        dpo_train_rx = torch.tensor([p[2] for p in dpo_train], dtype=torch.long)
+        dpo_train_ry = torch.tensor([p[3] for p in dpo_train], dtype=torch.long)
+        if dpo_val:
+            dpo_val_cx = torch.tensor([p[0] for p in dpo_val], dtype=torch.long)
+            dpo_val_cy = torch.tensor([p[1] for p in dpo_val], dtype=torch.long)
+            dpo_val_rx = torch.tensor([p[2] for p in dpo_val], dtype=torch.long)
+            dpo_val_ry = torch.tensor([p[3] for p in dpo_val], dtype=torch.long)
+        print(
+            f"[Stage 2/4] Selesai: {len(dpo_train):,} DPO train pairs"
+            + (f", {len(dpo_val):,} val pairs" if dpo_val else "")
             + f" dalam {(time.perf_counter()-t_load):.2f}s",
             flush=True,
         )
@@ -1102,14 +1209,73 @@ def main() -> None:
     _slot_events: List[Optional[torch.cuda.Event]] = [None, None]
     _slot_idx = 0
 
-    def lr_at(step: int) -> float:
-        if step < warmup:
-            return args.lr * float(step + 1) / float(warmup)
-        prog = float(step - warmup) / float(max(1, args.steps - warmup))
-        return args.lr * (0.1 + 0.9 * 0.5 * (1.0 + math.cos(math.pi * prog)))
+    total_decay_steps = args.cosine_total_steps if args.cosine_total_steps > 0 else args.steps
+    min_lr_ratio = max(0.0, min(1.0, float(args.lr_min_ratio)))
 
-    def sample_batch(from_val: bool = False) -> Tuple[torch.Tensor, torch.Tensor]:
+    def lr_at(step: int) -> float:
+        g_step = resumed_step + step if args.cosine_total_steps > 0 else step
+        if step < warmup and (args.cosine_total_steps <= 0 or resumed_step == 0):
+            return args.lr * float(step + 1) / float(warmup)
+        w_offset = warmup if args.cosine_total_steps <= 0 else 0
+        denom = max(1, total_decay_steps - w_offset)
+        prog = min(1.0, max(0.0, float(g_step - w_offset) / float(denom)))
+        return args.lr * (min_lr_ratio + (1.0 - min_lr_ratio) * 0.5 * (1.0 + math.cos(math.pi * prog)))
+
+    def sample_dpo_batch(
+        from_val: bool = False, batch_rng: Optional[np.random.Generator] = None
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        active_rng = batch_rng if batch_rng is not None else np_rng
+        assert dpo_train_cx is not None and dpo_train_cy is not None and dpo_train_rx is not None and dpo_train_ry is not None
+        if from_val and dpo_val_cx is not None and dpo_val_cy is not None and dpo_val_rx is not None and dpo_val_ry is not None:
+            cx, cy, rx, ry = dpo_val_cx, dpo_val_cy, dpo_val_rx, dpo_val_ry
+        else:
+            cx, cy, rx, ry = dpo_train_cx, dpo_train_cy, dpo_train_rx, dpo_train_ry
+        ix = torch.as_tensor(active_rng.integers(0, cx.size(0), size=args.batch_size), dtype=torch.long)
+        return cx[ix].to(device), cy[ix].to(device), rx[ix].to(device), ry[ix].to(device)
+
+    def compute_batch_loss(from_val: bool = False, batch_rng: Optional[np.random.Generator] = None) -> torch.Tensor:
+        if args.mode == "dpo":
+            assert ref_model is not None
+            cx, cy, rx, ry = sample_dpo_batch(from_val=from_val, batch_rng=batch_rng)
+            with torch.no_grad():
+                if use_amp:
+                    with torch.amp.autocast("cuda", dtype=amp_dtype):
+                        ref_c = _sequence_logprobs(ref_model(cx), cy)
+                        ref_r = _sequence_logprobs(ref_model(rx), ry)
+                else:
+                    ref_c = _sequence_logprobs(ref_model(cx), cy)
+                    ref_r = _sequence_logprobs(ref_model(rx), ry)
+            if use_amp:
+                with torch.amp.autocast("cuda", dtype=amp_dtype):
+                    pi_c = _sequence_logprobs(model(cx), cy)
+                    pi_r = _sequence_logprobs(model(rx), ry)
+            else:
+                pi_c = _sequence_logprobs(model(cx), cy)
+                pi_r = _sequence_logprobs(model(rx), ry)
+            logits_diff = (pi_c - ref_c) - (pi_r - ref_r)
+            return -F.logsigmoid(float(args.dpo_beta) * logits_diff).mean()
+
+        xb, yb = sample_batch(from_val=from_val, batch_rng=batch_rng)
+        if use_amp:
+            with torch.amp.autocast("cuda", dtype=amp_dtype):
+                logits = model(xb)
+                return F.cross_entropy(
+                    logits.view(-1, int(cfg["vocab_size"])),
+                    yb.reshape(-1),
+                    ignore_index=BPE_PAD_ID,
+                )
+        logits = model(xb)
+        return F.cross_entropy(
+            logits.view(-1, int(cfg["vocab_size"])),
+            yb.reshape(-1),
+            ignore_index=BPE_PAD_ID,
+        )
+
+    def sample_batch(
+        from_val: bool = False, batch_rng: Optional[np.random.Generator] = None
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
         nonlocal _slot_idx
+        active_rng = batch_rng if batch_rng is not None else np_rng
         if args.mode == "pretrain":
             assert train_stream is not None
             stream = (
@@ -1118,7 +1284,7 @@ def main() -> None:
                 else train_stream
             )
             max_start = len(stream) - seq_len - 1
-            ix = np_rng.integers(0, max_start + 1, size=args.batch_size)
+            ix = active_rng.integers(0, max_start + 1, size=args.batch_size)
             idx_mat = ix[:, None] + arange_seq
             if _pinned_pretrain is not None and _copy_stream is not None:
                 slot = _slot_idx & 1
@@ -1144,7 +1310,7 @@ def main() -> None:
             if (from_val and sft_val_x is not None and sft_val_y is not None)
             else (sft_train_x, sft_train_y)
         )
-        ix = torch.as_tensor(np_rng.integers(0, x_pool.size(0), size=args.batch_size), dtype=torch.long)
+        ix = torch.as_tensor(active_rng.integers(0, x_pool.size(0), size=args.batch_size), dtype=torch.long)
         xb, yb = x_pool[ix], y_pool[ix]
         if _pinned_sft_x is not None and _pinned_sft_y is not None and _copy_stream is not None:
             slot = _slot_idx & 1
@@ -1169,35 +1335,27 @@ def main() -> None:
     @torch.no_grad()
     def eval_val_loss() -> Optional[float]:
         has_val = (
-            args.mode == "pretrain" and val_stream is not None and len(val_stream) > seq_len + 1
-        ) or (args.mode == "sft" and sft_val_x is not None and sft_val_x.size(0) > 0)
+            (args.mode == "pretrain" and val_stream is not None and len(val_stream) > seq_len + 1)
+            or (args.mode == "sft" and sft_val_x is not None and sft_val_x.size(0) > 0)
+            or (args.mode == "dpo" and dpo_val_cx is not None and dpo_val_cx.size(0) > 0)
+        )
         if not has_val:
             return None
         model.eval()
+        val_rng = np.random.default_rng(args.seed + 99991)
         tot = 0.0
         n_b = max(1, args.eval_batches)
         for _ in range(n_b):
-            xb, yb = sample_batch(from_val=True)
-            if use_amp:
-                with torch.amp.autocast("cuda", dtype=amp_dtype):
-                    logits = model(xb)
-                    loss = F.cross_entropy(
-                        logits.view(-1, int(cfg["vocab_size"])),
-                        yb.reshape(-1),
-                        ignore_index=BPE_PAD_ID,
-                    )
-            else:
-                logits = model(xb)
-                loss = F.cross_entropy(
-                    logits.view(-1, int(cfg["vocab_size"])),
-                    yb.reshape(-1),
-                    ignore_index=BPE_PAD_ID,
-                )
+            loss = compute_batch_loss(from_val=True, batch_rng=val_rng)
             tot += float(loss.item())
         model.train()
         return tot / float(n_b)
 
     out_path = Path(args.output)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    history_path = out_path.with_suffix(".history.jsonl")
+    if not args.resume and history_path.exists():
+        history_path.unlink()
     model.train()
     t0 = time.perf_counter()
     t_steady: Optional[float] = None
@@ -1209,80 +1367,78 @@ def main() -> None:
     )
     if compiled:
         print("  [Compile] Step 1 akan melakukan kompilasi Triton (~15-30 detik)...", flush=True)
-    for step in range(args.steps):
-        lr = lr_at(step)
-        for pg in optimizer.param_groups:
-            pg["lr"] = lr
-        optimizer.zero_grad(set_to_none=True)
-        accum_loss_t = torch.zeros((), dtype=torch.float32, device=device)
-        for _ in range(args.grad_accum):
-            xb, yb = sample_batch(from_val=False)
-            if use_amp:
-                with torch.amp.autocast("cuda", dtype=amp_dtype):
-                    logits = model(xb)
-                    loss = F.cross_entropy(
-                        logits.view(-1, int(cfg["vocab_size"])),
-                        yb.reshape(-1),
-                        ignore_index=BPE_PAD_ID,
-                    )
-            else:
-                logits = model(xb)
-                loss = F.cross_entropy(
-                    logits.view(-1, int(cfg["vocab_size"])),
-                    yb.reshape(-1),
-                    ignore_index=BPE_PAD_ID,
-                )
-            scaled_loss = loss / args.grad_accum
+    with history_path.open("a", encoding="utf-8") as hist_f:
+        for step in range(args.steps):
+            lr = lr_at(step)
+            for pg in optimizer.param_groups:
+                pg["lr"] = lr
+            optimizer.zero_grad(set_to_none=True)
+            accum_loss_t = torch.zeros((), dtype=torch.float32, device=device)
+            for _ in range(args.grad_accum):
+                loss = compute_batch_loss(from_val=False)
+                scaled_loss = loss / args.grad_accum
+                if use_grad_scaler:
+                    scaler.scale(scaled_loss).backward()
+                else:
+                    scaled_loss.backward()
+                accum_loss_t.add_(scaled_loss.detach())
             if use_grad_scaler:
-                scaler.scale(scaled_loss).backward()
+                scaler.unscale_(optimizer)
+                torch.nn.utils.clip_grad_norm_(raw_model.parameters(), 1.0)
+                scaler.step(optimizer)
+                scaler.update()
             else:
-                scaled_loss.backward()
-            accum_loss_t.add_(scaled_loss.detach())
-        if use_grad_scaler:
-            scaler.unscale_(optimizer)
-            torch.nn.utils.clip_grad_norm_(raw_model.parameters(), 1.0)
-            scaler.step(optimizer)
-            scaler.update()
-        else:
-            torch.nn.utils.clip_grad_norm_(raw_model.parameters(), 1.0)
-            optimizer.step()
+                torch.nn.utils.clip_grad_norm_(raw_model.parameters(), 1.0)
+                optimizer.step()
 
-        total_step = resumed_step + step + 1
-        do_eval = args.eval_every > 0 and (step + 1) % args.eval_every == 0
-        do_save = args.save_every > 0 and (step + 1) % args.save_every == 0 and (step + 1) < args.steps
-        do_log = step == 0 or (step + 1) % log_every == 0 or step + 1 == args.steps or do_eval
-        val_str = ""
-        if do_eval:
-            print(f"  [Eval] menghitung val_loss ({args.eval_batches} batch)...", flush=True)
-            vl = eval_val_loss()
-            if vl is not None:
-                val_str = f" | val_loss={vl:.4f}"
+            total_step = resumed_step + step + 1
+            do_eval = args.eval_every > 0 and (step + 1) % args.eval_every == 0
+            do_save = args.save_every > 0 and (step + 1) % args.save_every == 0 and (step + 1) < args.steps
+            do_log = step == 0 or (step + 1) % log_every == 0 or step + 1 == args.steps or do_eval
+            vl: Optional[float] = None
+            val_str = ""
+            if do_eval:
+                print(f"  [Eval] menghitung val_loss ({args.eval_batches} batch)...", flush=True)
+                vl = eval_val_loss()
+                if vl is not None:
+                    val_str = f" | val_loss={vl:.4f}"
 
-        if do_log:
-            now = time.perf_counter()
-            if step == 0 or t_steady is None:
-                elapsed = max(now - t0, 1e-6)
-                measured_steps = step + 1
-            else:
-                elapsed = max(now - t_steady, 1e-6)
-                measured_steps = step
-            done_steps = step + 1
-            toks_s = (measured_steps * args.batch_size * args.grad_accum * seq_len) / elapsed
-            steps_s = measured_steps / elapsed
-            eta = max(0.0, (args.steps - done_steps) / max(steps_s, 1e-6))
-            pct = (100.0 * done_steps) / max(1, args.steps)
-            print(
-                f"  [Train] {fmt_bar(done_steps, args.steps)} {pct:5.1f}% "
-                f"({done_steps:,}/{args.steps:,}, total={total_step:,}) | "
-                f"lr={lr:.6f} | loss={float(accum_loss_t.item()):.4f}{val_str} | {toks_s:.0f} tok/s | ETA {eta:.1f}s",
-                flush=True,
-            )
-        if step == 0:
-            t_steady = time.perf_counter()
+            if do_log:
+                now = time.perf_counter()
+                if step == 0 or t_steady is None:
+                    elapsed = max(now - t0, 1e-6)
+                    measured_steps = step + 1
+                else:
+                    elapsed = max(now - t_steady, 1e-6)
+                    measured_steps = step
+                done_steps = step + 1
+                toks_s = (measured_steps * args.batch_size * args.grad_accum * seq_len) / elapsed
+                steps_s = measured_steps / elapsed
+                eta = max(0.0, (args.steps - done_steps) / max(steps_s, 1e-6))
+                pct = (100.0 * done_steps) / max(1, args.steps)
+                loss_val = float(accum_loss_t.item())
+                print(
+                    f"  [Train] {fmt_bar(done_steps, args.steps)} {pct:5.1f}% "
+                    f"({done_steps:,}/{args.steps:,}, total={total_step:,}) | "
+                    f"lr={lr:.6f} | loss={loss_val:.4f}{val_str} | {toks_s:.0f} tok/s | ETA {eta:.1f}s",
+                    flush=True,
+                )
+                hist_rec = {
+                    "step": total_step,
+                    "mode": args.mode,
+                    "lr": round(lr, 8),
+                    "train_loss": round(loss_val, 6),
+                    "val_loss": round(vl, 6) if vl is not None else None,
+                    "tok_s": round(toks_s, 1),
+                }
+                hist_f.write(json.dumps(hist_rec) + "\n")
+                hist_f.flush()
+            if step == 0:
+                t_steady = time.perf_counter()
 
-        if do_save:
-            save_allstats_safetensors(out_path, raw_model, total_step, args.seed)
-            print(f"  [Save] checkpoint berkala step={total_step} -> {out_path}", flush=True)
+            if do_save:
+                save_allstats_safetensors(out_path, raw_model, total_step, args.seed)
+                print(f"  [Save] checkpoint berkala step={total_step} -> {out_path}", flush=True)
 
     final_step = resumed_step + args.steps
     print(f"[Stage 4/4] Menyimpan checkpoint akhir step={final_step} -> {out_path}...", flush=True)

@@ -21,6 +21,8 @@ fn main() {
     let candidate_dirs = [
         PathBuf::from("data/raw/bps_ontology"),
         PathBuf::from("data/raw/bps_webapi"),
+        PathBuf::from("data/raw/bps_dynamic_verbalized"),
+        PathBuf::from("data/raw/bps_synthetic_reasoning"),
         PathBuf::from("data/raw/wikipedia_id"),
     ];
     let mut raw_dirs = Vec::new();
