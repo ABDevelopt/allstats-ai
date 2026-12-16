@@ -1082,6 +1082,24 @@ def main() -> None:
     warmup = min(50, max(1, args.steps // 20)) if resumed_step > 0 else max(1, args.steps // 10)
     np_rng = np.random.default_rng(args.seed + resumed_step)
     arange_seq = np.arange(seq_len + 1, dtype=np.int64)[None, :]
+    _copy_stream = torch.cuda.Stream(device=device) if device.type == "cuda" else None
+    _pinned_pretrain = (
+        [torch.empty((args.batch_size, seq_len + 1), dtype=torch.long, pin_memory=True) for _ in range(2)]
+        if (args.mode == "pretrain" and device.type == "cuda")
+        else None
+    )
+    _pinned_sft_x = (
+        [torch.empty((args.batch_size, seq_len), dtype=torch.long, pin_memory=True) for _ in range(2)]
+        if (args.mode == "sft" and device.type == "cuda")
+        else None
+    )
+    _pinned_sft_y = (
+        [torch.empty((args.batch_size, seq_len), dtype=torch.long, pin_memory=True) for _ in range(2)]
+        if (args.mode == "sft" and device.type == "cuda")
+        else None
+    )
+    _slot_events: List[Optional[torch.cuda.Event]] = [None, None]
+    _slot_idx = 0
 
     def lr_at(step: int) -> float:
         if step < warmup:
@@ -1090,6 +1108,7 @@ def main() -> None:
         return args.lr * (0.1 + 0.9 * 0.5 * (1.0 + math.cos(math.pi * prog)))
 
     def sample_batch(from_val: bool = False) -> Tuple[torch.Tensor, torch.Tensor]:
+        nonlocal _slot_idx
         if args.mode == "pretrain":
             assert train_stream is not None
             stream = (
@@ -1099,12 +1118,23 @@ def main() -> None:
             )
             max_start = len(stream) - seq_len - 1
             ix = np_rng.integers(0, max_start + 1, size=args.batch_size)
-            chunk = np.asarray(stream[ix[:, None] + arange_seq], dtype=np.int64)
-            t = torch.from_numpy(chunk)
-            if device.type == "cuda":
-                t = t.pin_memory().to(device, non_blocking=True)
+            idx_mat = ix[:, None] + arange_seq
+            if _pinned_pretrain is not None and _copy_stream is not None:
+                slot = _slot_idx & 1
+                _slot_idx += 1
+                ev_prev = _slot_events[slot]
+                if ev_prev is not None:
+                    ev_prev.synchronize()
+                np.copyto(_pinned_pretrain[slot].numpy(), stream[idx_mat], casting="unsafe")
+                main_stream = torch.cuda.current_stream(device=device)
+                with torch.cuda.stream(_copy_stream):
+                    t = _pinned_pretrain[slot].to(device, non_blocking=True)
+                ev = _copy_stream.record_event()
+                _slot_events[slot] = ev
+                main_stream.wait_event(ev)
+                t.record_stream(main_stream)
             else:
-                t = t.to(device)
+                t = torch.from_numpy(np.asarray(stream[idx_mat], dtype=np.int64)).to(device)
             return t[:, :-1], t[:, 1:]
 
         assert sft_train_x is not None and sft_train_y is not None
@@ -1115,8 +1145,24 @@ def main() -> None:
         )
         ix = torch.as_tensor(np_rng.integers(0, x_pool.size(0), size=args.batch_size), dtype=torch.long)
         xb, yb = x_pool[ix], y_pool[ix]
-        if device.type == "cuda":
-            return xb.pin_memory().to(device, non_blocking=True), yb.pin_memory().to(device, non_blocking=True)
+        if _pinned_sft_x is not None and _pinned_sft_y is not None and _copy_stream is not None:
+            slot = _slot_idx & 1
+            _slot_idx += 1
+            ev_prev = _slot_events[slot]
+            if ev_prev is not None:
+                ev_prev.synchronize()
+            _pinned_sft_x[slot].copy_(xb)
+            _pinned_sft_y[slot].copy_(yb)
+            main_stream = torch.cuda.current_stream(device=device)
+            with torch.cuda.stream(_copy_stream):
+                dx = _pinned_sft_x[slot].to(device, non_blocking=True)
+                dy = _pinned_sft_y[slot].to(device, non_blocking=True)
+            ev = _copy_stream.record_event()
+            _slot_events[slot] = ev
+            main_stream.wait_event(ev)
+            dx.record_stream(main_stream)
+            dy.record_stream(main_stream)
+            return dx, dy
         return xb.to(device), yb.to(device)
 
     @torch.no_grad()
@@ -1153,6 +1199,7 @@ def main() -> None:
     out_path = Path(args.output)
     model.train()
     t0 = time.perf_counter()
+    t_steady: Optional[float] = None
     log_every = max(1, min(50, args.steps // 20))
     print(
         f"[Stage 3/4] Memulai training {args.steps:,} steps "
@@ -1166,7 +1213,7 @@ def main() -> None:
         for pg in optimizer.param_groups:
             pg["lr"] = lr
         optimizer.zero_grad(set_to_none=True)
-        accum_loss = 0.0
+        accum_loss_t = torch.zeros((), dtype=torch.float32, device=device)
         for _ in range(args.grad_accum):
             xb, yb = sample_batch(from_val=False)
             if use_amp:
@@ -1184,16 +1231,25 @@ def main() -> None:
                     yb.reshape(-1),
                     ignore_index=BPE_PAD_ID,
                 )
-            scaler.scale(loss / args.grad_accum).backward()
-            accum_loss += float(loss.item()) / args.grad_accum
-        scaler.unscale_(optimizer)
-        torch.nn.utils.clip_grad_norm_(raw_model.parameters(), 1.0)
-        scaler.step(optimizer)
-        scaler.update()
+            scaled_loss = loss / args.grad_accum
+            if use_grad_scaler:
+                scaler.scale(scaled_loss).backward()
+            else:
+                scaled_loss.backward()
+            accum_loss_t.add_(scaled_loss.detach())
+        if use_grad_scaler:
+            scaler.unscale_(optimizer)
+            torch.nn.utils.clip_grad_norm_(raw_model.parameters(), 1.0)
+            scaler.step(optimizer)
+            scaler.update()
+        else:
+            torch.nn.utils.clip_grad_norm_(raw_model.parameters(), 1.0)
+            optimizer.step()
 
         total_step = resumed_step + step + 1
         do_eval = args.eval_every > 0 and (step + 1) % args.eval_every == 0
         do_save = args.save_every > 0 and (step + 1) % args.save_every == 0 and (step + 1) < args.steps
+        do_log = step == 0 or (step + 1) % log_every == 0 or step + 1 == args.steps or do_eval
         val_str = ""
         if do_eval:
             print(f"  [Eval] menghitung val_loss ({args.eval_batches} batch)...", flush=True)
@@ -1201,19 +1257,27 @@ def main() -> None:
             if vl is not None:
                 val_str = f" | val_loss={vl:.4f}"
 
-        if step == 0 or (step + 1) % log_every == 0 or step + 1 == args.steps or do_eval:
-            elapsed = max(time.perf_counter() - t0, 1e-6)
+        if do_log:
+            now = time.perf_counter()
+            if step == 0 or t_steady is None:
+                elapsed = max(now - t0, 1e-6)
+                measured_steps = step + 1
+            else:
+                elapsed = max(now - t_steady, 1e-6)
+                measured_steps = step
             done_steps = step + 1
-            toks_s = (done_steps * args.batch_size * args.grad_accum * seq_len) / elapsed
-            steps_s = done_steps / elapsed
+            toks_s = (measured_steps * args.batch_size * args.grad_accum * seq_len) / elapsed
+            steps_s = measured_steps / elapsed
             eta = max(0.0, (args.steps - done_steps) / max(steps_s, 1e-6))
             pct = (100.0 * done_steps) / max(1, args.steps)
             print(
                 f"  [Train] {fmt_bar(done_steps, args.steps)} {pct:5.1f}% "
                 f"({done_steps:,}/{args.steps:,}, total={total_step:,}) | "
-                f"lr={lr:.6f} | loss={accum_loss:.4f}{val_str} | {toks_s:.0f} tok/s | ETA {eta:.1f}s",
+                f"lr={lr:.6f} | loss={float(accum_loss_t.item()):.4f}{val_str} | {toks_s:.0f} tok/s | ETA {eta:.1f}s",
                 flush=True,
             )
+        if step == 0:
+            t_steady = time.perf_counter()
 
         if do_save:
             save_allstats_safetensors(out_path, raw_model, total_step, args.seed)
