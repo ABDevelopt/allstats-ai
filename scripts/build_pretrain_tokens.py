@@ -3,10 +3,11 @@
 Allstats AI — Resume-Safe Streaming Token Builder (`uint16`/`uint32` `.bin`).
 
 Streams large-scale public Indonesian corpora (`wikimedia/wikipedia`,
-`HuggingFaceFW/fineweb-2` `ind_Latn`, `allenai/c4` `id`), interleaves official
-BPS records (`--bps-jsonl`), encodes with `AllstatsBpeTokenizer` (`bpe_v0.2.json`),
-and writes directly to binary `uint16`/`uint32` `.bin` files ready for
-zero-copy `np.memmap` pre-training in `scripts/train_gpu_llm.py --train-bin`.
+`HuggingFaceFW/fineweb-2` `ind_Latn`, `allenai/c4` `id`) or local offline JSONL,
+interleaves official BPS records (`--bps-jsonl`), encodes with
+`AllstatsBpeTokenizer` (`bpe_v0.2.json`), and writes directly to binary
+`uint16`/`uint32` `.bin` files ready for zero-copy `np.memmap` pre-training in
+`scripts/train_gpu_llm.py --train-bin`.
 
 Default `--target-tokens 2_200_000_000` (Chinchilla 20:1 for `small` ~110M, ~4.4 GB `.bin`).
 """
@@ -15,16 +16,18 @@ from __future__ import annotations
 
 import argparse
 import array
+from collections import deque
 from concurrent.futures import ProcessPoolExecutor
+import hashlib
 import json
 import os
 from pathlib import Path
 import random
+import re
 import sys
 import time
-from typing import Any, Dict, Iterable, Iterator, List, Optional, Tuple
+from typing import Any, Deque, Dict, Iterator, List, Optional, Tuple
 
-import numpy as np
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
@@ -74,6 +77,36 @@ _BOILERPLATE_MARKERS = (
     "javascript is required",
     "enable javascript",
 )
+
+
+def sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        for chunk in iter(lambda: f.read(1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _doc_text_digest(text: str) -> bytes:
+    norm = re.sub(r"\s+", " ", text.strip().lower())
+    return hashlib.blake2b(norm.encode("utf-8", errors="ignore"), digest_size=16).digest()
+
+
+def _doc_id_digest(doc_id: str) -> bytes:
+    return hashlib.blake2b(f"id:{doc_id}".encode("utf-8", errors="ignore"), digest_size=16).digest()
+
+
+def _norm_split(raw: Any) -> str:
+    if raw is None:
+        return ""
+    s = str(raw).strip().lower()
+    if s in ("val", "valid", "validation", "dev"):
+        return "validation"
+    if s in ("train", "tr"):
+        return "train"
+    if s == "test":
+        return "test"
+    return ""
 
 
 def _has_excessive_repetition(text: str) -> bool:
@@ -128,7 +161,6 @@ def is_clean_code_text(text: str, min_chars: int = 80) -> bool:
     if len(text) < min_chars:
         return False
     low = text[:1024].lower()
-    # Keep HTML markup out of code streams unless truly small examples; block minified JS/HTML dumps
     if "<!doctype" in low or "<html" in low or "</body>" in low:
         return False
     lines = text[:2048].splitlines()
@@ -140,44 +172,6 @@ def is_clean_code_text(text: str, min_chars: int = 80) -> bool:
     printable = sum(1 for ch in sample if ch == "\n" or ch == "\t" or (32 <= ord(ch) <= 126))
     non_ws = sum(1 for ch in sample if not ch.isspace())
     return (printable / len(sample)) >= 0.90 and non_ws >= 30 and not _has_excessive_repetition(text)
-
-
-def load_bps_token_chunks(
-    bps_jsonl: Optional[Path], tokenizer: AllstatsBpeTokenizer
-) -> List[List[int]]:
-    if bps_jsonl is None or not bps_jsonl.exists():
-        return []
-    chunks: List[List[int]] = []
-    with bps_jsonl.open("r", encoding="utf-8") as f:
-        for line in f:
-            line = line.strip()
-            if not line:
-                continue
-            rec = json.loads(line)
-            txt = str(rec.get("text") or "").strip()
-            if len(txt) < 30:
-                continue
-            ids = tokenizer.encode(txt, add_bos=True, add_eos=True)
-            if ids:
-                chunks.append(ids)
-    return chunks
-
-
-def _iter_offline_jsonl(path: Path, max_chars_per_doc: int) -> Iterator[str]:
-    while True:
-        yielded = False
-        with path.open("r", encoding="utf-8") as f:
-            for line in f:
-                line = line.strip()
-                if not line:
-                    continue
-                rec = json.loads(line)
-                txt = str(rec.get("text") or "").strip()
-                if len(txt) >= 30:
-                    yielded = True
-                    yield txt[:max_chars_per_doc] if max_chars_per_doc > 0 else txt
-        if not yielded:
-            return
 
 
 def _extract_row_text(row: Dict[str, Any], text_kind: str) -> str:
@@ -192,50 +186,98 @@ def _extract_row_text(row: Dict[str, Any], text_kind: str) -> str:
     return str(row.get("text") or "").strip()
 
 
-def _iter_hf_source(
-    repo: str,
-    name: Optional[str],
-    split: str,
-    skip_docs: int,
-    max_chars_per_doc: int,
-    is_code: bool = False,
-    text_kind: str = "text",
-) -> Iterator[Tuple[int, str]]:
-    from datasets import load_dataset
+def _chunk_text(txt: str, max_chars_per_doc: int, kind: str, min_len: Optional[int] = None) -> List[str]:
+    eff_min = min_len if min_len is not None else (30 if kind in ("bps", "offline") else (80 if kind in ("code", "reasoning") else 120))
+    if max_chars_per_doc <= 0 or len(txt) <= max_chars_per_doc:
+        return [txt] if len(txt) >= eff_min else []
+    chunks: List[str] = []
+    for start in range(0, len(txt), max_chars_per_doc):
+        seg = txt[start : start + max_chars_per_doc]
+        if kind != "code":
+            seg = seg.strip()
+        if len(seg) >= eff_min:
+            chunks.append(seg)
+    return chunks
 
-    kind = "code" if is_code else text_kind
-    kwargs: Dict[str, Any] = {"split": split, "streaming": True}
-    ds = load_dataset(repo, name, **kwargs) if name else load_dataset(repo, **kwargs)
-    if skip_docs > 0 and hasattr(ds, "skip"):
-        ds = ds.skip(skip_docs)
-        doc_idx = skip_docs
-    else:
-        doc_idx = 0
-    for row in ds:
-        txt = _extract_row_text(row, kind)
-        doc_idx += 1
-        if kind == "code":
-            ok = is_clean_code_text(txt)
-        elif kind == "reasoning":
-            ok = is_clean_reasoning_text(txt)
-        else:
-            ok = is_clean_indonesian_text(txt)
-        if not ok:
-            continue
-        if max_chars_per_doc > 0 and len(txt) > max_chars_per_doc:
-            # Split long clean articles/files into bounded chunks so full text contributes.
-            for start in range(0, len(txt), max_chars_per_doc):
-                seg = txt[start : start + max_chars_per_doc]
-                if kind != "code":
-                    seg = seg.strip()
-                if len(seg) >= (80 if kind == "code" else 120):
-                    yield doc_idx, seg
-        else:
-            yield doc_idx, txt
+
+def _count_unique_offline_docs(path: Path, cap: int = 2) -> int:
+    seen: set[bytes] = set()
+    with path.open("r", encoding="utf-8", errors="ignore") as f:
+        for line in f:
+            s = line.strip()
+            if not s:
+                continue
+            try:
+                rec = json.loads(s)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(rec, dict):
+                continue
+            txt = str(rec.get("text") or "").strip()
+            if len(txt) < 30:
+                continue
+            seen.add(_doc_text_digest(txt))
+            if len(seen) >= cap:
+                return len(seen)
+    return len(seen)
+
+
+def _doc_split_for_local(
+    rec: Dict[str, Any],
+    txt_digest: bytes,
+    has_independent_val: bool,
+    allow_auto_split: bool,
+    default_split: str = "train",
+    val_frac: float = 0.05,
+) -> str:
+    explicit = _norm_split(rec.get("split"))
+    if explicit:
+        return explicit
+    if has_independent_val or not allow_auto_split:
+        return default_split
+    fam = str(rec.get("family_id") or rec.get("document_id") or "").strip()
+    key_bytes = hashlib.blake2b(fam.encode("utf-8"), digest_size=4).digest() if fam else txt_digest[:4]
+    bucket = int.from_bytes(key_bytes, "big") % 10000
+    return "validation" if bucket < int(round(val_frac * 10000)) else "train"
+
+
+class SeenDigestStore:
+    """Persistent exact-dedup digest store backed by an append-only 16-byte binary log."""
+
+    def __init__(self, bin_path: Path) -> None:
+        self.bin_path = bin_path
+        self.digests: set[bytes] = set()
+        self.count = 0
+
+    def load_or_truncate(self, expected_count: int) -> None:
+        if not self.bin_path.exists():
+            self.digests.clear()
+            self.count = 0
+            return
+        expected_bytes = expected_count * 16
+        actual_bytes = self.bin_path.stat().st_size
+        if actual_bytes != expected_bytes:
+            with self.bin_path.open("r+b") as f:
+                f.truncate(min(actual_bytes, expected_bytes))
+        raw = self.bin_path.read_bytes()
+        n = len(raw) // 16
+        self.digests = {raw[i * 16 : (i + 1) * 16] for i in range(n)}
+        self.count = n
+
+    def add_and_flush(self, new_digests: List[bytes]) -> None:
+        if not new_digests:
+            return
+        self.bin_path.parent.mkdir(parents=True, exist_ok=True)
+        with self.bin_path.open("ab") as f:
+            for d in new_digests:
+                if len(d) == 16:
+                    f.write(d)
+                    self.count += 1
 
 
 def _write_state_atomic(state_path: Path, state: Dict[str, Any]) -> None:
-    tmp = state_path.with_suffix(".state.tmp")
+    state_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = state_path.with_name(f".{state_path.name}.tmp")
     tmp.write_text(json.dumps(state, indent=2), encoding="utf-8")
     os.replace(tmp, state_path)
 
@@ -256,101 +298,477 @@ def _batched_encode(
     return out
 
 
+def _encode_rng_state(rng: random.Random) -> List[Any]:
+    ver, internal, gauss = rng.getstate()
+    return [ver, list(internal), gauss]
+
+
+def _decode_rng_state(raw: Any) -> Tuple[Any, ...]:
+    return (raw[0], tuple(raw[1]), raw[2])
+
+
+def _iter_local_jsonl_chunks(
+    path: Path,
+    kind: str,
+    target_split: str,
+    max_chars_per_doc: int,
+    start_wrap: int,
+    start_doc_offset: int,
+    start_chunk_idx: int,
+    allow_wrap: bool,
+    has_independent_val: bool,
+    allow_auto_split: bool,
+    other_split_seen: set[bytes],
+    global_seen: Optional[SeenDigestStore],
+) -> Iterator[Tuple[int, int, int, int, str, List[bytes]]]:
+    """
+    Streams chunks from a local JSONL file starting at exact (wrap_round, doc_offset, chunk_idx).
+    Document-level deduplication and split filtering happen BEFORE chunking or repeating.
+    Yields (source_index=0, wrap_round, doc_offset, chunk_idx, text, new_digests_on_first_chunk).
+    """
+    wrap = start_wrap
+    doc_start = start_doc_offset
+    chunk_start = start_chunk_idx
+
+    while True:
+        round_seen: set[bytes] = set()
+        yielded_this_round = False
+        doc_idx = -1
+        with path.open("r", encoding="utf-8", errors="ignore") as f:
+            for line in f:
+                s = line.strip()
+                if not s:
+                    continue
+                try:
+                    rec = json.loads(s)
+                except json.JSONDecodeError:
+                    continue
+                if not isinstance(rec, dict):
+                    continue
+                doc_idx += 1
+                txt = _extract_row_text(rec, "code" if kind == "code" else ("reasoning" if kind == "reasoning" else "text"))
+                if len(txt) < 30:
+                    if doc_idx >= doc_start:
+                        chunk_start = 0
+                    continue
+                if kind == "code" and not is_clean_code_text(txt, min_chars=30):
+                    if doc_idx >= doc_start:
+                        chunk_start = 0
+                    continue
+                if kind == "reasoning" and not is_clean_reasoning_text(txt, min_chars=30):
+                    if doc_idx >= doc_start:
+                        chunk_start = 0
+                    continue
+
+                txt_dig = _doc_text_digest(txt)
+                doc_id = str(rec.get("document_id") or "").strip()
+                id_dig = _doc_id_digest(doc_id) if doc_id else b""
+
+                # Never emit a document that belongs to the opposite split.
+                if txt_dig in other_split_seen or (id_dig and id_dig in other_split_seen):
+                    if doc_idx >= doc_start:
+                        chunk_start = 0
+                    continue
+
+                doc_split = _doc_split_for_local(
+                    rec,
+                    txt_dig,
+                    has_independent_val=has_independent_val,
+                    allow_auto_split=allow_auto_split,
+                    default_split=target_split if has_independent_val else "train",
+                )
+                if doc_split != target_split:
+                    if doc_idx >= doc_start:
+                        chunk_start = 0
+                    continue
+
+                if txt_dig in round_seen or (id_dig and id_dig in round_seen):
+                    if doc_idx >= doc_start:
+                        chunk_start = 0
+                    continue
+                round_seen.add(txt_dig)
+                if id_dig:
+                    round_seen.add(id_dig)
+
+                if doc_idx < doc_start:
+                    continue
+
+                resuming_mid_doc = (wrap == start_wrap and doc_idx == start_doc_offset and chunk_start > 0)
+                new_digs: List[bytes] = []
+                if wrap == 0 and global_seen is not None and not resuming_mid_doc:
+                    if txt_dig in global_seen.digests or (id_dig and id_dig in global_seen.digests):
+                        chunk_start = 0
+                        continue
+                    new_digs.append(txt_dig)
+                    if id_dig:
+                        new_digs.append(id_dig)
+
+                chunks = _chunk_text(txt, max_chars_per_doc, kind, min_len=30)
+                if not chunks:
+                    chunk_start = 0
+                    continue
+                c0 = chunk_start if doc_idx == doc_start else 0
+                for c_idx in range(c0, len(chunks)):
+                    yielded_this_round = True
+                    yield (0, wrap, doc_idx, c_idx, chunks[c_idx], new_digs if c_idx == c0 else [])
+                chunk_start = 0
+
+        if not allow_wrap or not yielded_this_round:
+            return
+        wrap += 1
+        doc_start = 0
+        chunk_start = 0
+
+
+def _iter_hf_source_chunks(
+    sources: List[Tuple[str, Optional[str], str]],
+    kind: str,
+    max_chars_per_doc: int,
+    start_source_idx: int,
+    start_doc_offset: int,
+    start_chunk_idx: int,
+    global_seen: SeenDigestStore,
+    other_split_seen: set[bytes],
+    target_split: str = "train",
+    val_holdout_frac: float = 0.04,
+) -> Iterator[Tuple[int, int, int, int, str, List[bytes]]]:
+    """Streams chunks from HF datasets lazily; only imported when --no-hf is False."""
+    from datasets import load_dataset
+
+    for s_idx in range(start_source_idx, len(sources)):
+        repo, name, split = sources[s_idx]
+        skip_n = start_doc_offset if s_idx == start_source_idx else 0
+        c0_first = start_chunk_idx if s_idx == start_source_idx else 0
+        print(
+            f"[Token Builder] Stream {kind} {s_idx + 1}/{len(sources)}: {repo} ({name or 'default'}, skip={skip_n:,})...",
+            flush=True,
+        )
+        try:
+            kwargs: Dict[str, Any] = {"split": split, "streaming": True}
+            ds = load_dataset(repo, name, **kwargs) if name else load_dataset(repo, **kwargs)
+            if skip_n > 0 and hasattr(ds, "skip"):
+                ds = ds.skip(skip_n)
+                doc_idx = skip_n - 1
+            else:
+                doc_idx = -1
+            for row in ds:
+                doc_idx += 1
+                if doc_idx < skip_n:
+                    continue
+                txt = _extract_row_text(row, kind)
+                if kind == "code":
+                    ok = is_clean_code_text(txt)
+                elif kind == "reasoning":
+                    ok = is_clean_reasoning_text(txt)
+                else:
+                    ok = is_clean_indonesian_text(txt)
+                if not ok:
+                    c0_first = 0
+                    continue
+
+                txt_dig = _doc_text_digest(txt)
+                resuming_mid_doc = (s_idx == start_source_idx and doc_idx == skip_n and c0_first > 0)
+                if not resuming_mid_doc and (txt_dig in other_split_seen or txt_dig in global_seen.digests):
+                    c0_first = 0
+                    continue
+
+                # Assign document split BEFORE chunking so all chunks stay in the same split.
+                bucket = int.from_bytes(txt_dig[:4], "big") % 10000
+                doc_split = "validation" if (kind == "text" and bucket < int(round(val_holdout_frac * 10000))) else "train"
+                if doc_split != target_split:
+                    c0_first = 0
+                    continue
+
+                chunks = _chunk_text(txt, max_chars_per_doc, kind, min_len=30)
+                if not chunks:
+                    c0_first = 0
+                    continue
+                c0 = c0_first if doc_idx == skip_n else 0
+                for c_idx in range(c0, len(chunks)):
+                    yield (s_idx, 0, doc_idx, c_idx, chunks[c_idx], [txt_dig] if (c_idx == c0 and not resuming_mid_doc) else [])
+                c0_first = 0
+        except Exception as exc:
+            print(f"  [Warn] Sumber {kind} {repo} terhenti ({exc}), lanjut sumber berikutnya...", flush=True)
+
+
+def _validate_resume_config(
+    state_path: Path,
+    bin_path: Path,
+    expected_cfg: Dict[str, Any],
+    item_bytes: int,
+    label: str,
+) -> Optional[Dict[str, Any]]:
+    if not state_path.exists():
+        if bin_path.exists() and bin_path.stat().st_size > 0:
+            raise RuntimeError(
+                f"Cannot append to existing non-empty {bin_path} without matching {state_path}. "
+                f"Remove stale files or use a clean --out-dir."
+            )
+        return None
+
+    loaded = json.loads(state_path.read_text(encoding="utf-8"))
+    check_keys = ("vocab_size", "dtype", "tokenizer_sha256", "preset", "max_chars_per_doc", "no_hf", "ratios", "sources")
+    mismatches: List[str] = []
+    for k in check_keys:
+        if loaded.get(k) != expected_cfg.get(k):
+            mismatches.append(f"{k}: saved={loaded.get(k)!r} vs current={expected_cfg.get(k)!r}")
+    if mismatches:
+        raise ValueError(
+            f"Resume mismatch in {label} ({state_path}); refusing to append across incompatible settings:\n  - "
+            + "\n  - ".join(mismatches)
+        )
+
+    tokens_written = int(loaded.get("tokens_written", 0))
+    if tokens_written > 0 and not bin_path.exists():
+        raise FileNotFoundError(f"Resume state {state_path} expects {tokens_written} tokens, but {bin_path} is missing.")
+
+    if bin_path.exists():
+        expected_bytes = tokens_written * item_bytes
+        actual_bytes = bin_path.stat().st_size
+        if actual_bytes != expected_bytes:
+            with bin_path.open("r+b") as f:
+                f.truncate(min(actual_bytes, expected_bytes))
+            loaded["tokens_written"] = bin_path.stat().st_size // item_bytes
+    return loaded
+
+
+def _build_sources_manifest(args: argparse.Namespace, off_main: Optional[Path], bps_path: Optional[Path], bps_val_path: Optional[Path]) -> Dict[str, Any]:
+    id_sources = DEFAULT_HF_SOURCES[:1] if args.preset == "midtrain" else DEFAULT_HF_SOURCES
+    return {
+        "id": [str(off_main)] if args.no_hf and off_main else [[r, n, s] for r, n, s in id_sources],
+        "bps": str(bps_path) if (args.bps_ratio > 0.0 and bps_path) else None,
+        "bps_val": str(bps_val_path) if bps_val_path else None,
+        "code": str(args.offline_code_jsonl) if (args.code_ratio > 0.0 and args.no_hf) else ([[r, n, s] for r, n, s in CODE_HF_SOURCES] if args.code_ratio > 0.0 else None),
+        "edu": str(args.offline_edu_jsonl) if (args.edu_ratio > 0.0 and args.no_hf) else ([[r, n, s] for r, n, s in EDU_HF_SOURCES] if args.edu_ratio > 0.0 else None),
+        "reasoning": str(args.offline_reasoning_jsonl) if (args.reasoning_ratio > 0.0 and args.no_hf) else ([[r, n, s] for r, n, s in REASON_HF_SOURCES] if args.reasoning_ratio > 0.0 else None),
+    }
+
+
+def _collect_local_train_seen(paths: List[Optional[Path]]) -> set[bytes]:
+    """Collect normalized text & doc_id digests from explicit train JSONLs to guard val split."""
+    out: set[bytes] = set()
+    for p in paths:
+        if p is None or not p.is_file():
+            continue
+        with p.open("r", encoding="utf-8", errors="ignore") as f:
+            for line in f:
+                s = line.strip()
+                if not s:
+                    continue
+                try:
+                    rec = json.loads(s)
+                except json.JSONDecodeError:
+                    continue
+                if not isinstance(rec, dict):
+                    continue
+                if _norm_split(rec.get("split")) == "validation":
+                    continue
+                txt = str(rec.get("text") or "").strip()
+                if len(txt) >= 30:
+                    out.add(_doc_text_digest(txt))
+                did = str(rec.get("document_id") or "").strip()
+                if did:
+                    out.add(_doc_id_digest(did))
+    return out
+
+
 def build_streaming_tokens(args: argparse.Namespace) -> None:
     bpe_path = Path(args.tokenizer)
+    if not bpe_path.is_file():
+        raise FileNotFoundError(f"Tokenizer file not found: {bpe_path}")
     tokenizer = AllstatsBpeTokenizer(bpe_path)
+    tok_sha256 = sha256_file(bpe_path)
     typecode = "H" if tokenizer.vocab_size <= 65535 else "I"
     dtype_name = "uint16" if typecode == "H" else "uint32"
     item_bytes = 2 if typecode == "H" else 4
+
+    for rname, rval in (
+        ("bps_ratio", args.bps_ratio),
+        ("code_ratio", args.code_ratio),
+        ("edu_ratio", args.edu_ratio),
+        ("reasoning_ratio", args.reasoning_ratio),
+    ):
+        if rval < 0.0:
+            raise ValueError(f"--{rname.replace('_', '-')} cannot be negative: {rval}")
+    ratio_sum = args.bps_ratio + args.code_ratio + args.edu_ratio + args.reasoning_ratio
+    if ratio_sum > 1.0 + 1e-6:
+        raise ValueError(f"Sum of auxiliary + BPS ratios ({ratio_sum:.4f}) exceeds 1.0.")
+    id_ratio = max(0.0, 1.0 - ratio_sum)
+
+    # Validate required local paths upfront (never call HF when --no-hf is set).
+    bps_explicit = args.bps_jsonl is not None
+    bps_path: Optional[Path] = Path(args.bps_jsonl) if args.bps_jsonl else Path("data/processed/allstats_v0.2/train.jsonl")
+    if args.bps_ratio > 0.0:
+        if not bps_path.is_file():
+            if args.no_hf or bps_explicit:
+                raise FileNotFoundError(f"Required --bps-jsonl input missing (bps_ratio={args.bps_ratio}): {bps_path}")
+            bps_path = None
+    else:
+        if bps_explicit and args.bps_jsonl and not bps_path.is_file():
+            raise FileNotFoundError(f"Explicit --bps-jsonl path missing: {bps_path}")
+        if not bps_path.is_file():
+            bps_path = None
+
+    bps_val_explicit = args.bps_val_jsonl is not None
+    bps_val_path: Optional[Path] = Path(args.bps_val_jsonl) if args.bps_val_jsonl else Path("data/processed/allstats_v0.2/validation.jsonl")
+    if bps_val_explicit:
+        if args.bps_val_jsonl and not bps_val_path.is_file():
+            raise FileNotFoundError(f"Explicit --bps-val-jsonl path missing: {bps_val_path}")
+        if not args.bps_val_jsonl:
+            bps_val_path = None
+    elif not bps_val_path.is_file():
+        bps_val_path = None
+
+    off_main: Optional[Path] = Path(args.offline_jsonl) if args.offline_jsonl else None
+    if off_main is not None and not off_main.is_file():
+        raise FileNotFoundError(f"--offline-jsonl input missing: {off_main}")
+
+    if args.no_hf:
+        if id_ratio > 0.0:
+            if off_main is None:
+                if bps_path is not None and bps_path.is_file():
+                    off_main = bps_path
+                else:
+                    raise FileNotFoundError(
+                        "In --no-hf mode with non-zero main ID ratio, provide a valid --offline-jsonl or --bps-jsonl."
+                    )
+        for flag_name, ratio_val, raw_p in (
+            ("--offline-code-jsonl", args.code_ratio, args.offline_code_jsonl),
+            ("--offline-edu-jsonl", args.edu_ratio, args.offline_edu_jsonl),
+            ("--offline-reasoning-jsonl", args.reasoning_ratio, args.offline_reasoning_jsonl),
+        ):
+            if ratio_val > 0.0:
+                if not raw_p or not Path(raw_p).is_file():
+                    raise FileNotFoundError(
+                        f"In --no-hf mode with ratio > 0 ({ratio_val}), required local path {flag_name} is missing: {raw_p!r}"
+                    )
 
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     train_bin = out_dir / "train_tokens.bin"
     val_bin = out_dir / "val_tokens.bin"
-    state_path = out_dir / "train_tokens.state.json"
+    train_state_path = out_dir / "train_tokens.state.json"
+    val_state_path = out_dir / "val_tokens.state.json"
+    train_seen_path = out_dir / "train_tokens.seen.bin"
+    val_seen_path = out_dir / "val_tokens.seen.bin"
 
-    state: Dict[str, Any] = {
+    sources_manifest = _build_sources_manifest(args, off_main, bps_path, bps_val_path)
+    ratios_cfg = {
+        "bps": round(float(args.bps_ratio), 8),
+        "code": round(float(args.code_ratio), 8),
+        "edu": round(float(args.edu_ratio), 8),
+        "reasoning": round(float(args.reasoning_ratio), 8),
+        "id": round(float(id_ratio), 8),
+    }
+    expected_cfg = {
         "vocab_size": int(tokenizer.vocab_size),
         "dtype": dtype_name,
-        "target_tokens": int(args.target_tokens),
-        "val_target_tokens": int(args.val_tokens),
-        "tokens_written": 0,
-        "val_tokens_written": 0,
-        "source_index": 0,
-        "docs_seen_in_source": 0,
-        "code_source_index": 0,
-        "code_docs_seen": 0,
-        "code_tokens_written": 0,
-        "edu_source_index": 0,
-        "edu_docs_seen": 0,
-        "edu_tokens_written": 0,
-        "reason_source_index": 0,
-        "reason_docs_seen": 0,
-        "reason_tokens_written": 0,
-        "bps_docs_interleaved": 0,
-        "completed": False,
+        "tokenizer_sha256": tok_sha256,
+        "preset": args.preset,
+        "max_chars_per_doc": int(args.max_chars_per_doc),
+        "no_hf": bool(args.no_hf),
+        "ratios": ratios_cfg,
+        "sources": sources_manifest,
     }
 
-    if state_path.exists() and train_bin.exists():
-        loaded = json.loads(state_path.read_text(encoding="utf-8"))
-        if (
-            loaded.get("vocab_size") == tokenizer.vocab_size
-            and loaded.get("dtype") == dtype_name
-        ):
-            state.update(loaded)
-            state["target_tokens"] = int(args.target_tokens)
-            state["val_target_tokens"] = int(args.val_tokens)
-            expected_train_bytes = int(state["tokens_written"]) * item_bytes
-            actual_train_bytes = train_bin.stat().st_size
-            if actual_train_bytes != expected_train_bytes:
-                # Truncate trailing partial flush back to committed token boundary.
-                with train_bin.open("r+b") as tf:
-                    tf.truncate(min(actual_train_bytes, expected_train_bytes))
-                state["tokens_written"] = train_bin.stat().st_size // item_bytes
-            if val_bin.exists():
-                expected_val_bytes = int(state["val_tokens_written"]) * item_bytes
-                actual_val_bytes = val_bin.stat().st_size
-                if actual_val_bytes != expected_val_bytes:
-                    with val_bin.open("r+b") as vf:
-                        vf.truncate(min(actual_val_bytes, expected_val_bytes))
-                    state["val_tokens_written"] = val_bin.stat().st_size // item_bytes
-            state["completed"] = (
-                int(state["tokens_written"]) >= int(args.target_tokens)
-                and int(state["val_tokens_written"]) >= int(args.val_tokens)
-            )
-            print(
-                f"[Resume Token Builder] {int(state['tokens_written']):,}/{int(args.target_tokens):,} "
-                f"train tokens, {int(state['val_tokens_written']):,}/{int(args.val_tokens):,} val tokens",
-                flush=True,
-            )
-        else:
-            print("[Warn] Tokenizer/dtype berubah, membangun ulang .bin dari awal...", flush=True)
-            train_bin.unlink(missing_ok=True)
-            val_bin.unlink(missing_ok=True)
+    loaded_train = _validate_resume_config(train_state_path, train_bin, expected_cfg, item_bytes, "train")
+    loaded_val = _validate_resume_config(val_state_path, val_bin, expected_cfg, item_bytes, "val")
 
-    if state["completed"]:
+    def _default_stream_state() -> Dict[str, Any]:
+        return {
+            "source_index": 0,
+            "wrap_round": 0,
+            "doc_offset": 0,
+            "chunk_index": 0,
+            "tokens_written": 0,
+            "exhausted": False,
+        }
+
+    rng = random.Random(args.seed)
+
+    if loaded_train is not None:
+        train_state = loaded_train
+        train_state["target_tokens"] = int(args.target_tokens)
+        train_state["val_target_tokens"] = int(args.val_tokens)
+        if train_state.get("rng_state"):
+            rng.setstate(_decode_rng_state(train_state["rng_state"]))
+    else:
+        train_state = {
+            **expected_cfg,
+            "target_tokens": int(args.target_tokens),
+            "val_target_tokens": int(args.val_tokens),
+            "tokens_written": 0,
+            "val_tokens_written": 0,
+            "seen_hashes_count": 0,
+            "streams": {
+                "id": _default_stream_state(),
+                "bps": _default_stream_state(),
+                "code": _default_stream_state(),
+                "edu": _default_stream_state(),
+                "reasoning": _default_stream_state(),
+            },
+            "code_tokens_written": 0,
+            "edu_tokens_written": 0,
+            "reason_tokens_written": 0,
+            "bps_tokens_written": 0,
+            "id_tokens_written": 0,
+            "train_completed": False,
+            "val_completed": False,
+            "completed": False,
+            "rng_state": _encode_rng_state(rng),
+        }
+
+    if loaded_val is not None:
+        val_state = loaded_val
+        val_state["target_tokens"] = int(args.val_tokens)
+    else:
+        val_state = {
+            **expected_cfg,
+            "target_tokens": int(args.val_tokens),
+            "tokens_written": 0,
+            "seen_hashes_count": 0,
+            "streams": {
+                "bps_val": _default_stream_state(),
+                "offline_val": _default_stream_state(),
+                "hf_val": _default_stream_state(),
+            },
+            "val_insufficient": False,
+            "val_completed": False,
+            "completed": False,
+            "rng_state": _encode_rng_state(rng),
+        }
+
+    train_seen = SeenDigestStore(train_seen_path)
+    train_seen.load_or_truncate(int(train_state.get("seen_hashes_count", 0)))
+    val_seen = SeenDigestStore(val_seen_path)
+    val_seen.load_or_truncate(int(val_state.get("seen_hashes_count", 0)))
+
+    if train_state.get("train_completed") and (val_state.get("val_completed") or val_state.get("val_insufficient")):
         print(
-            f"[Token Builder] Target tercapai! train={int(state['tokens_written']):,} tokens "
-            f"({train_bin.stat().st_size / (1024**3):.2f} GB) | val={int(state['val_tokens_written']):,} tokens.",
+            f"[Token Builder] Target tercapai! train={int(train_state['tokens_written']):,}/{int(args.target_tokens):,} tok | "
+            f"val={int(val_state['tokens_written']):,}/{int(args.val_tokens):,} tok | "
+            f"val_completed={val_state.get('val_completed')}",
             flush=True,
         )
         return
 
-    bps_chunks = load_bps_token_chunks(
-        Path(args.bps_jsonl) if args.bps_jsonl else None, tokenizer
-    )
-    bps_val_chunks = load_bps_token_chunks(
-        Path(args.bps_val_jsonl) if args.bps_val_jsonl else None, tokenizer
-    )
-    rng = random.Random(args.seed + int(state["tokens_written"]))
-    if bps_chunks:
-        print(f"  [BPS Pool] {len(bps_chunks):,} train chunks siap disisipkan (ratio={args.bps_ratio:.2f})", flush=True)
+    if loaded_train is not None:
+        print(
+            f"[Resume Token Builder] {int(train_state['tokens_written']):,}/{int(args.target_tokens):,} "
+            f"train tokens, {int(val_state['tokens_written']):,}/{int(args.val_tokens):,} val tokens",
+            flush=True,
+        )
 
-    t_start = time.perf_counter()
-    start_tokens = int(state["tokens_written"])
-    pass_tokens = 0
-    next_save_at = start_tokens + max(1, int(args.save_every_tokens))
-    next_log_at = start_tokens + max(1, min(int(args.save_every_tokens), int(args.target_tokens) // 40))
+    # Check if offline main source has >= 2 unique docs before permitting auto-split when no --bps-val-jsonl exists.
+    has_independent_val = bps_val_path is not None
+    allow_off_auto_split = False
+    if args.no_hf and off_main is not None and not has_independent_val:
+        allow_off_auto_split = _count_unique_offline_docs(off_main, cap=2) >= 2
+
+    # Build cross-split guard sets for train vs val.
+    known_train_digests = set(train_seen.digests)
+    if args.no_hf:
+        known_train_digests |= _collect_local_train_seen([off_main, bps_path if args.bps_ratio > 0.0 else None])
 
     workers = max(1, int(args.workers))
     pool_ctx: Optional[ProcessPoolExecutor] = (
@@ -361,260 +779,300 @@ def build_streaming_tokens(args: argparse.Namespace) -> None:
 
     train_buf = array.array(typecode)
     val_buf = array.array(typecode)
-    bps_idx = int(state.get("bps_docs_interleaved", 0)) % max(1, len(bps_chunks))
-    bps_val_idx = 0
+    pending_train_digests: List[bytes] = []
+    pending_val_digests: List[bytes] = []
 
-    def flush_buffers(tf: Any, vf: Any, force_state: bool = False) -> None:
+    t_start = time.perf_counter()
+    start_train_tokens = int(train_state["tokens_written"])
+    pass_tokens = 0
+    next_save_at = start_train_tokens + max(1, int(args.save_every_tokens))
+
+    def flush_all(tf: Any, vf: Any, force_state: bool = False) -> None:
         nonlocal next_save_at
         if train_buf:
             train_buf.tofile(tf)
             tf.flush()
-            state["tokens_written"] = int(state["tokens_written"]) + len(train_buf)
+            train_state["tokens_written"] = int(train_state["tokens_written"]) + len(train_buf)
             del train_buf[:]
+        if pending_train_digests:
+            train_seen.add_and_flush(pending_train_digests)
+            pending_train_digests.clear()
+            train_state["seen_hashes_count"] = train_seen.count
+
         if val_buf:
             val_buf.tofile(vf)
             vf.flush()
-            state["val_tokens_written"] = int(state["val_tokens_written"]) + len(val_buf)
+            val_state["tokens_written"] = int(val_state["tokens_written"]) + len(val_buf)
             del val_buf[:]
-        if force_state or int(state["tokens_written"]) >= next_save_at:
-            _write_state_atomic(state_path, state)
-            next_save_at = int(state["tokens_written"]) + max(1, int(args.save_every_tokens))
+        if pending_val_digests:
+            val_seen.add_and_flush(pending_val_digests)
+            pending_val_digests.clear()
+            val_state["seen_hashes_count"] = val_seen.count
 
-    def append_bps_interleave(token_target_budget: int) -> None:
-        nonlocal bps_idx
-        if not bps_chunks or args.bps_ratio <= 0.0:
-            return
-        added = 0
-        while added < token_target_budget:
-            c = bps_chunks[bps_idx % len(bps_chunks)]
-            train_buf.extend(c)
-            added += len(c)
-            bps_idx += 1
-            state["bps_docs_interleaved"] = int(state["bps_docs_interleaved"]) + 1
+        train_state["val_tokens_written"] = int(val_state["tokens_written"])
+        train_state["rng_state"] = _encode_rng_state(rng)
+        val_state["rng_state"] = _encode_rng_state(rng)
+
+        if force_state or int(train_state["tokens_written"]) >= next_save_at:
+            _write_state_atomic(train_state_path, train_state)
+            _write_state_atomic(val_state_path, val_state)
+            next_save_at = int(train_state["tokens_written"]) + max(1, int(args.save_every_tokens))
 
     try:
         with train_bin.open("ab") as tf, val_bin.open("ab") as vf:
-            # Ensure initial BPS val coverage so val_tokens reaches target reliably.
-            while (
-                int(state["val_tokens_written"]) + len(val_buf) < int(args.val_tokens) // 4
-                and bps_val_chunks
-            ):
-                c = bps_val_chunks[bps_val_idx % len(bps_val_chunks)]
-                val_buf.extend(c)
-                bps_val_idx += 1
-                if bps_val_idx >= len(bps_val_chunks):
-                    break
+            # Phase 1: Validation stream (NEVER wraps, NEVER copies train docs, each unique val doc used <= 1 time).
+            if not val_state.get("val_completed") and not val_state.get("val_insufficient") and int(args.val_tokens) > 0:
+                val_sources: List[Tuple[str, Iterator[Tuple[int, int, int, int, str, List[bytes]]]]] = []
+                if bps_val_path is not None:
+                    vs_bps = val_state["streams"]["bps_val"]
+                    if not vs_bps.get("exhausted"):
+                        val_sources.append((
+                            "bps_val",
+                            _iter_local_jsonl_chunks(
+                                bps_val_path, "bps", "validation", args.max_chars_per_doc,
+                                int(vs_bps["wrap_round"]), int(vs_bps["doc_offset"]), int(vs_bps["chunk_index"]),
+                                allow_wrap=False, has_independent_val=True, allow_auto_split=False,
+                                other_split_seen=known_train_digests, global_seen=val_seen,
+                            ),
+                        ))
+                if args.no_hf and off_main is not None and allow_off_auto_split:
+                    vs_off = val_state["streams"]["offline_val"]
+                    if not vs_off.get("exhausted"):
+                        val_sources.append((
+                            "offline_val",
+                            _iter_local_jsonl_chunks(
+                                off_main, "offline", "validation", args.max_chars_per_doc,
+                                int(vs_off["wrap_round"]), int(vs_off["doc_offset"]), int(vs_off["chunk_index"]),
+                                allow_wrap=False, has_independent_val=False, allow_auto_split=True,
+                                other_split_seen=known_train_digests, global_seen=val_seen,
+                            ),
+                        ))
+                if not args.no_hf and not val_sources:
+                    vs_hf = val_state["streams"]["hf_val"]
+                    if not vs_hf.get("exhausted"):
+                        id_srcs = DEFAULT_HF_SOURCES[:1] if args.preset == "midtrain" else DEFAULT_HF_SOURCES
+                        val_sources.append((
+                            "hf_val",
+                            _iter_hf_source_chunks(
+                                id_srcs, "text", args.max_chars_per_doc,
+                                int(vs_hf["source_index"]), int(vs_hf["doc_offset"]), int(vs_hf["chunk_index"]),
+                                global_seen=val_seen, other_split_seen=known_train_digests, target_split="validation",
+                            ),
+                        ))
 
-            def process_text_batch(
-                batch_texts: List[str], src_doc_pos: int, stream_kind: str = "id"
-            ) -> bool:
-                nonlocal pass_tokens, next_log_at
-                state_key_map = {
-                    "code": ("code_docs_seen", "code_tokens_written"),
-                    "edu": ("edu_docs_seen", "edu_tokens_written"),
-                    "reasoning": ("reason_docs_seen", "reason_tokens_written"),
-                    "id": ("docs_seen_in_source", None),
-                }
-                doc_k, tok_k = state_key_map[stream_kind]
-                state[doc_k] = src_doc_pos
-                encoded_list = _batched_encode(batch_texts, tokenizer, pool_ctx)
-                stream_tok_added = 0
-                for seq in encoded_list:
-                    cur_tr_now = int(state["tokens_written"]) + len(train_buf)
-                    cur_va_now = int(state["val_tokens_written"]) + len(val_buf)
-                    need_val = cur_va_now < int(args.val_tokens)
-                    if need_val and (cur_tr_now >= int(args.target_tokens) or rng.random() < 0.04):
-                        val_buf.extend(seq)
-                    elif cur_tr_now < int(args.target_tokens):
-                        train_buf.extend(seq)
-                        stream_tok_added += len(seq)
+                for vkey, v_iter in val_sources:
+                    vs = val_state["streams"][vkey]
+                    while int(val_state["tokens_written"]) + len(val_buf) < int(args.val_tokens):
+                        batch_items: List[Tuple[int, int, int, int, str, List[bytes]]] = []
+                        try:
+                            for _ in range(args.batch_docs):
+                                batch_items.append(next(v_iter))
+                        except StopIteration:
+                            vs["exhausted"] = True
+                        if not batch_items:
+                            break
+                        encoded = _batched_encode([it[4] for it in batch_items], tokenizer, pool_ctx)
+                        for (s_i, wr, d_off, c_i, _, new_digs), seq in zip(batch_items, encoded):
+                            if int(val_state["tokens_written"]) + len(val_buf) >= int(args.val_tokens):
+                                vs["exhausted"] = False
+                                break
+                            val_buf.extend(seq)
+                            for d in new_digs:
+                                val_seen.digests.add(d)
+                            pending_val_digests.extend(new_digs)
+                            vs["source_index"] = s_i
+                            vs["wrap_round"] = wr
+                            vs["doc_offset"] = d_off
+                            vs["chunk_index"] = c_i + 1
+                            vs["tokens_written"] = int(vs["tokens_written"]) + len(seq)
+                        if len(val_buf) >= 65536:
+                            flush_all(tf, vf, force_state=True)
+                    if int(val_state["tokens_written"]) + len(val_buf) >= int(args.val_tokens):
+                        break
 
-                if tok_k is not None:
-                    state[tok_k] = int(state.get(tok_k, 0)) + stream_tok_added
-                elif args.bps_ratio > 0.0 and bps_chunks and stream_tok_added > 0:
-                    aux_ratio = (
-                        max(0.0, float(args.code_ratio))
-                        + max(0.0, float(args.edu_ratio))
-                        + max(0.0, float(args.reasoning_ratio))
-                    )
-                    id_share = max(0.05, 1.0 - float(args.bps_ratio) - aux_ratio)
-                    bps_budget = int(stream_tok_added * (float(args.bps_ratio) / id_share))
-                    rem_budget = max(0, int(args.target_tokens) - (int(state["tokens_written"]) + len(train_buf)))
-                    append_bps_interleave(min(bps_budget, rem_budget))
-
-                cur_train = int(state["tokens_written"]) + len(train_buf)
-                pass_tokens = cur_train - start_tokens
-                if len(train_buf) >= 262_144 or cur_train >= int(args.target_tokens):
-                    flush_buffers(tf, vf, force_state=(cur_train >= next_save_at))
-
-                if cur_train >= next_log_at or cur_train >= int(args.target_tokens):
-                    dt = max(time.perf_counter() - t_start, 1e-6)
-                    tok_s = pass_tokens / dt
-                    rem = max(0, int(args.target_tokens) - cur_train)
-                    eta = rem / max(tok_s, 1.0)
-                    mb = (cur_train * item_bytes) / (1024 * 1024)
-                    pct = (100.0 * min(cur_train, int(args.target_tokens))) / max(1, int(args.target_tokens))
-                    code_m = int(state.get("code_tokens_written", 0)) / 1_000_000.0
-                    edu_m = int(state.get("edu_tokens_written", 0)) / 1_000_000.0
-                    rsn_m = int(state.get("reason_tokens_written", 0)) / 1_000_000.0
+                cur_val = int(val_state["tokens_written"]) + len(val_buf)
+                if cur_val >= int(args.val_tokens):
+                    val_state["val_completed"] = True
+                    val_state["completed"] = True
+                else:
+                    val_state["val_insufficient"] = True
+                    val_state["val_completed"] = False
+                    val_state["completed"] = False
                     print(
-                        f"  [StreamBin] {fmt_bar(cur_train, int(args.target_tokens))} {pct:5.1f}% "
-                        f"({cur_train:,}/{int(args.target_tokens):,} tok, {mb:.1f} MB) | "
-                        f"code={code_m:.1f}M edu={edu_m:.1f}M rsn={rsn_m:.1f}M | "
-                        f"val={int(state['val_tokens_written']) + len(val_buf):,} | {tok_s:,.0f} tok/s | ETA {eta/60.0:.1f}m",
+                        f"[Warn] Validation docs tidak mencukupi ({cur_val:,}/{int(args.val_tokens):,} tokens); "
+                        f"menandai val_completed=false (tidak mengulang/menyalin data train ke val).",
                         flush=True,
                     )
-                    next_log_at = cur_train + max(1, min(int(args.save_every_tokens), int(args.target_tokens) // 40))
+                flush_all(tf, vf, force_state=True)
 
-                if args.max_pass_tokens > 0 and pass_tokens >= int(args.max_pass_tokens):
-                    return True
-                if cur_train >= int(args.target_tokens) and (int(state["val_tokens_written"]) + len(val_buf)) >= int(args.val_tokens):
-                    return True
-                return False
+            # Phase 2: Streaming train with proportional deficit scheduling relative to target_tokens.
+            def _make_train_iter(stream_key: str) -> Optional[Iterator[Tuple[int, int, int, int, str, List[bytes]]]]:
+                st = train_state["streams"][stream_key]
+                if st.get("exhausted"):
+                    return None
+                s_idx = int(st["source_index"])
+                wr = int(st["wrap_round"])
+                d_off = int(st["doc_offset"])
+                c_idx = int(st["chunk_index"])
+                if stream_key == "bps":
+                    if args.bps_ratio <= 0.0 or bps_path is None:
+                        st["exhausted"] = True
+                        return None
+                    return _iter_local_jsonl_chunks(
+                        bps_path, "bps", "train", args.max_chars_per_doc, wr, d_off, c_idx,
+                        allow_wrap=True, has_independent_val=True, allow_auto_split=False,
+                        other_split_seen=val_seen.digests, global_seen=train_seen,
+                    )
+                if args.no_hf:
+                    path_map = {
+                        "id": (off_main, "offline", allow_off_auto_split),
+                        "code": (Path(args.offline_code_jsonl) if args.offline_code_jsonl else None, "code", False),
+                        "edu": (Path(args.offline_edu_jsonl) if args.offline_edu_jsonl else None, "edu", False),
+                        "reasoning": (Path(args.offline_reasoning_jsonl) if args.offline_reasoning_jsonl else None, "reasoning", False),
+                    }
+                    p, knd, auto_sp = path_map[stream_key]
+                    if p is None or not p.is_file():
+                        st["exhausted"] = True
+                        return None
+                    return _iter_local_jsonl_chunks(
+                        p, knd, "train", args.max_chars_per_doc, wr, d_off, c_idx,
+                        allow_wrap=True, has_independent_val=has_independent_val, allow_auto_split=auto_sp,
+                        other_split_seen=val_seen.digests, global_seen=train_seen,
+                    )
+                hf_map = {
+                    "id": (DEFAULT_HF_SOURCES[:1] if args.preset == "midtrain" else DEFAULT_HF_SOURCES, "text"),
+                    "code": (CODE_HF_SOURCES, "code"),
+                    "edu": (EDU_HF_SOURCES, "edu"),
+                    "reasoning": (REASON_HF_SOURCES, "reasoning"),
+                }
+                srcs, knd = hf_map[stream_key]
+                return _iter_hf_source_chunks(
+                    srcs, knd, args.max_chars_per_doc, s_idx, d_off, c_idx,
+                    global_seen=train_seen, other_split_seen=val_seen.digests, target_split="train",
+                )
 
-            def _aux_chunk_generator(
-                kind: str,
-                sources: List[Tuple[str, Optional[str], str]],
-                src_idx_key: str,
-                docs_key: str,
-                offline_path: Optional[Path],
-            ) -> Iterator[Tuple[int, str]]:
-                if offline_path is not None and offline_path.exists():
-                    for idx_c, txt in enumerate(_iter_offline_jsonl(offline_path, args.max_chars_per_doc), 1):
-                        yield idx_c, txt
-                    return
-                for s_idx in range(int(state.get(src_idx_key, 0)), len(sources)):
-                    repo, name, split = sources[s_idx]
-                    skip_c = int(state.get(docs_key, 0)) if s_idx == int(state.get(src_idx_key, 0)) else 0
-                    state[src_idx_key] = s_idx
-                    print(f"[Token Builder] Stream {kind} {s_idx + 1}/{len(sources)}: {repo} ({name or 'default'}, skip={skip_c:,})...", flush=True)
-                    try:
-                        for doc_pos, seg in _iter_hf_source(repo, name, split, skip_c, args.max_chars_per_doc, text_kind=kind):
-                            yield doc_pos, seg
-                    except Exception as exc:
-                        print(f"  [Warn] Sumber {kind} {repo} terhenti ({exc}), lanjut sumber berikutnya...", flush=True)
-                    state[docs_key] = 0
-
-            aux_streams: List[Dict[str, Any]] = []
-            for kind, ratio, hf_srcs, si_key, di_key, tk_key, off_arg in (
-                ("code", args.code_ratio, CODE_HF_SOURCES, "code_source_index", "code_docs_seen", "code_tokens_written", args.offline_code_jsonl),
-                ("edu", args.edu_ratio, EDU_HF_SOURCES, "edu_source_index", "edu_docs_seen", "edu_tokens_written", args.offline_edu_jsonl),
-                ("reasoning", args.reasoning_ratio, REASON_HF_SOURCES, "reason_source_index", "reason_docs_seen", "reason_tokens_written", args.offline_reasoning_jsonl),
+            active_streams: Dict[str, Dict[str, Any]] = {}
+            for skey, rval in (
+                ("id", id_ratio),
+                ("bps", float(args.bps_ratio)),
+                ("code", float(args.code_ratio)),
+                ("edu", float(args.edu_ratio)),
+                ("reasoning", float(args.reasoning_ratio)),
             ):
-                if ratio > 0.0:
-                    off_p = Path(off_arg) if off_arg else None
-                    aux_streams.append(
-                        {
-                            "kind": kind,
-                            "ratio": float(ratio),
-                            "docs_key": di_key,
-                            "tok_key": tk_key,
-                            "iter": _aux_chunk_generator(kind, hf_srcs, si_key, di_key, off_p),
+                if rval > 0.0:
+                    it = _make_train_iter(skey)
+                    if it is not None:
+                        active_streams[skey] = {
+                            "ratio": rval,
+                            "iter": it,
+                            "queue": deque(),  # type: Deque[Tuple[Tuple[int, int, int, int, str, List[bytes]], List[int]]]
                             "exhausted": False,
                         }
-                    )
 
-            def maybe_interleave_aux() -> bool:
-                while True:
-                    cur_tr = max(1, int(state["tokens_written"]) + len(train_buf))
-                    best_cfg = None
-                    best_deficit = 0.0
-                    for st_cfg in aux_streams:
-                        if st_cfg["exhausted"]:
-                            continue
-                        cur_aux = int(state.get(st_cfg["tok_key"], 0))
-                        deficit = st_cfg["ratio"] - (cur_aux / cur_tr)
-                        if deficit > best_deficit:
-                            best_deficit = deficit
-                            best_cfg = st_cfg
-                    if best_cfg is None:
-                        return False
-                    cbatch: List[str] = []
-                    c_last = int(state.get(best_cfg["docs_key"], 0))
-                    try:
-                        for _ in range(args.batch_docs):
-                            c_last, c_txt = next(best_cfg["iter"])
-                            cbatch.append(c_txt)
-                    except StopIteration:
-                        best_cfg["exhausted"] = True
-                    if cbatch and process_text_batch(cbatch, c_last, stream_kind=best_cfg["kind"]):
-                        return True
+            def _refill_stream_queue(skey: str) -> bool:
+                scfg = active_streams[skey]
+                if scfg["queue"]:
+                    return True
+                if scfg["exhausted"]:
+                    train_state["streams"][skey]["exhausted"] = True
+                    return False
+                batch_raw: List[Tuple[int, int, int, int, str, List[bytes]]] = []
+                try:
+                    for _ in range(max(1, min(args.batch_docs, 64))):
+                        batch_raw.append(next(scfg["iter"]))
+                except StopIteration:
+                    scfg["exhausted"] = True
+                if not batch_raw:
+                    train_state["streams"][skey]["exhausted"] = True
+                    return False
+                enc_seqs = _batched_encode([item[4] for item in batch_raw], tokenizer, pool_ctx)
+                for item, seq in zip(batch_raw, enc_seqs):
+                    scfg["queue"].append((item, seq))
+                return bool(scfg["queue"])
 
-            if args.no_hf:
-                off_path = Path(args.offline_jsonl) if args.offline_jsonl else Path(args.bps_jsonl)
-                print(f"[Token Builder] Mode offline lokal dari {off_path}...", flush=True)
-                batch: List[str] = []
-                for idx_off, txt in enumerate(_iter_offline_jsonl(off_path, args.max_chars_per_doc), 1):
-                    batch.append(txt)
-                    if len(batch) >= args.batch_docs:
-                        stop = process_text_batch(batch, idx_off, stream_kind="id")
-                        batch.clear()
-                        if stop or maybe_interleave_aux():
-                            break
-                if batch and not (
-                    (args.max_pass_tokens > 0 and pass_tokens >= int(args.max_pass_tokens))
-                    or (int(state["tokens_written"]) + len(train_buf) >= int(args.target_tokens))
-                ):
-                    process_text_batch(batch, int(state["docs_seen_in_source"]) + len(batch), stream_kind="id")
-                    maybe_interleave_aux()
-            else:
-                id_sources = DEFAULT_HF_SOURCES[:1] if args.preset == "midtrain" else DEFAULT_HF_SOURCES
-                for src_i in range(int(state["source_index"]), len(id_sources)):
-                    repo, name, split = id_sources[src_i]
-                    skip_n = int(state["docs_seen_in_source"]) if src_i == int(state["source_index"]) else 0
-                    state["source_index"] = src_i
-                    print(
-                        f"[Token Builder] Streaming sumber {src_i + 1}/{len(id_sources)}: "
-                        f"{repo} ({name or 'default'}, skip={skip_n:,})...",
-                        flush=True,
-                    )
-                    batch = []
-                    stopped_early = False
-                    try:
-                        last_pos = skip_n
-                        for doc_pos, txt in _iter_hf_source(repo, name, split, skip_n, args.max_chars_per_doc):
-                            last_pos = doc_pos
-                            batch.append(txt)
-                            if len(batch) >= args.batch_docs:
-                                stopped_early = process_text_batch(batch, doc_pos, stream_kind="id")
-                                batch.clear()
-                                if stopped_early or maybe_interleave_aux():
-                                    stopped_early = True
-                                    break
-                        if batch and not stopped_early:
-                            stopped_early = process_text_batch(batch, last_pos, stream_kind="id") or maybe_interleave_aux()
-                    except Exception as exc:
-                        print(f"  [Warn] Sumber {repo} terhenti ({exc}), lanjut sumber berikutnya...", flush=True)
-                        if batch:
-                            stopped_early = process_text_batch(batch, int(state["docs_seen_in_source"]), stream_kind="id")
-                    if stopped_early:
-                        break
-                    state["docs_seen_in_source"] = 0
+            stopped_by_pass_cap = False
+            while (int(train_state["tokens_written"]) + len(train_buf)) < int(args.target_tokens):
+                if args.max_pass_tokens > 0 and pass_tokens >= int(args.max_pass_tokens):
+                    stopped_by_pass_cap = True
+                    break
 
-                # Top up val buffer if needed and fill remaining target from BPS if all HF streams ended early.
-                while (int(state["val_tokens_written"]) + len(val_buf)) < int(args.val_tokens) and bps_val_chunks:
-                    val_buf.extend(bps_val_chunks[bps_val_idx % len(bps_val_chunks)])
-                    bps_val_idx += 1
-                while (int(state["tokens_written"]) + len(train_buf)) < int(args.target_tokens) and bps_chunks:
-                    c = bps_chunks[bps_idx % len(bps_chunks)]
-                    train_buf.extend(c)
-                    bps_idx += 1
-                    state["bps_docs_interleaved"] = int(state["bps_docs_interleaved"]) + 1
+                cur_tr_now = int(train_state["tokens_written"]) + len(train_buf)
+                best_key: Optional[str] = None
+                best_deficit = -1e18
+                for skey, scfg in active_streams.items():
+                    if not _refill_stream_queue(skey):
+                        continue
+                    realized = int(train_state["streams"][skey]["tokens_written"])
+                    # Deficit relative to target proportions across total tokens so far (+1 lookahead).
+                    deficit = scfg["ratio"] * float(cur_tr_now + 1) - float(realized)
+                    if deficit > best_deficit:
+                        best_deficit = deficit
+                        best_key = skey
 
-            flush_buffers(tf, vf, force_state=True)
-            state["completed"] = (
-                int(state["tokens_written"]) >= int(args.target_tokens)
-                and int(state["val_tokens_written"]) >= int(args.val_tokens)
-            )
-            _write_state_atomic(state_path, state)
+                if best_key is None:
+                    break
+
+                item, seq = active_streams[best_key]["queue"][0]
+                if args.max_pass_tokens > 0 and pass_tokens > 0 and (pass_tokens + len(seq)) > int(args.max_pass_tokens):
+                    stopped_by_pass_cap = True
+                    break
+
+                active_streams[best_key]["queue"].popleft()
+                s_i, wr, d_off, c_i, _, new_digs = item
+                train_buf.extend(seq)
+                for d in new_digs:
+                    train_seen.digests.add(d)
+                pending_train_digests.extend(new_digs)
+                pass_tokens += len(seq)
+
+                st = train_state["streams"][best_key]
+                st["source_index"] = s_i
+                st["wrap_round"] = wr
+                st["doc_offset"] = d_off
+                st["chunk_index"] = c_i + 1
+                st["tokens_written"] = int(st["tokens_written"]) + len(seq)
+
+                # Keep backward-compatible top-level counters in sync.
+                top_key_map = {
+                    "code": "code_tokens_written",
+                    "edu": "edu_tokens_written",
+                    "reasoning": "reason_tokens_written",
+                    "bps": "bps_tokens_written",
+                    "id": "id_tokens_written",
+                }
+                tk = top_key_map[best_key]
+                train_state[tk] = int(train_state["streams"][best_key]["tokens_written"])
+
+                cur_tr_after = int(train_state["tokens_written"]) + len(train_buf)
+                if len(train_buf) >= 262_144 or cur_tr_after >= int(args.target_tokens):
+                    flush_all(tf, vf, force_state=(cur_tr_after >= next_save_at))
+
+            if int(train_state["tokens_written"]) + len(train_buf) == 0 and not stopped_by_pass_cap:
+                raise RuntimeError("Zero train tokens produced from configured sources.")
+
+            flush_all(tf, vf, force_state=True)
+            train_done = int(train_state["tokens_written"]) >= int(args.target_tokens)
+            val_done = bool(val_state.get("val_completed"))
+            train_state["train_completed"] = train_done
+            train_state["val_completed"] = val_done
+            train_state["completed"] = train_done and val_done
+            _write_state_atomic(train_state_path, train_state)
+            _write_state_atomic(val_state_path, val_state)
     finally:
         if pool_ctx is not None:
             pool_ctx.shutdown(wait=True)
 
+    dt = max(time.perf_counter() - t_start, 1e-6)
+    tot_tr = max(1, int(train_state["tokens_written"]))
+    realized_pcts = {
+        k: round(100.0 * int(train_state["streams"][k]["tokens_written"]) / tot_tr, 2)
+        for k in ("id", "bps", "code", "edu", "reasoning")
+    }
     print(
-        f"[Token Builder] Selesai sesi: train={int(state['tokens_written']):,}/{int(args.target_tokens):,} tok "
+        f"[Token Builder] Sesi selesai ({dt:.1f}s): train={int(train_state['tokens_written']):,}/{int(args.target_tokens):,} tok "
         f"({train_bin.stat().st_size / (1024 * 1024):.2f} MB), "
-        f"val={int(state['val_tokens_written']):,} tok | completed={state['completed']}",
+        f"val={int(val_state['tokens_written']):,}/{int(args.val_tokens):,} tok | "
+        f"realized_pct={realized_pcts} | train_completed={train_state['train_completed']} val_completed={val_state['val_completed']}",
         flush=True,
     )
 
@@ -626,8 +1084,8 @@ def main() -> None:
     parser.add_argument("--out-dir", default="data/pretrain_tokens")
     parser.add_argument("--target-tokens", type=int, default=0, help="0 uses preset default (2.2B pretrain / 1.2B midtrain)")
     parser.add_argument("--val-tokens", type=int, default=2_000_000)
-    parser.add_argument("--bps-jsonl", default="data/processed/allstats_v0.2/train.jsonl")
-    parser.add_argument("--bps-val-jsonl", default="data/processed/allstats_v0.2/validation.jsonl")
+    parser.add_argument("--bps-jsonl", default=None, help="BPS train JSONL (defaults to data/processed/allstats_v0.2/train.jsonl)")
+    parser.add_argument("--bps-val-jsonl", default=None, help="BPS validation JSONL (defaults to data/processed/allstats_v0.2/validation.jsonl if present)")
     parser.add_argument("--bps-ratio", type=float, default=-1.0, help="Fraction of BPS tokens (<0 uses preset default)")
     parser.add_argument("--code-ratio", type=float, default=-1.0, help="Fraction of source code tokens (<0 uses preset default)")
     parser.add_argument("--edu-ratio", type=float, default=-1.0, help="Fraction of Cosmopedia/FineWeb-Edu tokens (<0 uses preset default)")
