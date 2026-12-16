@@ -239,21 +239,25 @@ def audit_sft_jsonl(
             continue
 
         msgs = rec.get("messages")
-        if not isinstance(msgs, list) or len(msgs) < 2:
+        if not isinstance(msgs, list) or len(msgs) < 2 or not all(isinstance(m, dict) for m in msgs):
             invalid_schema += 1
             continue
 
         valid_schema += 1
         user_txt = ""
         asst_txt = ""
+        all_turns: List[str] = []
+        asst_turns: List[str] = []
         total_tok = 2  # BOS + trailing EOS
         for m in msgs:
             role = str(m.get("role", "")).lower()
             content = str(m.get("content", "")).strip()
+            all_turns.append(content)
             if role == "user":
                 user_txt = content
             elif role == "assistant":
                 asst_txt = content
+                asst_turns.append(content)
             total_tok += len(tokenizer.encode(f"<|{role}|>\n{content}\n<|end|>\n", add_bos=False, add_eos=False))
 
         if not asst_txt:
@@ -269,17 +273,18 @@ def audit_sft_jsonl(
             truncated_rows += 1
             eos_lost_rows += 1
 
-        if "```" in asst_txt or RE_CODE_HINT.search(asst_txt):
+        all_asst = "\n".join(asst_turns)
+        if "```" in all_asst or RE_CODE_HINT.search(all_asst):
             code_fence_rows += 1
             source_counts["code_or_sql"] += 1
         elif user_txt.startswith("Konteks BPS:"):
             source_counts["bps_rag"] += 1
-        elif RE_BPS_HINT.search(user_txt) or RE_BPS_HINT.search(asst_txt):
+        elif RE_BPS_HINT.search(user_txt) or RE_BPS_HINT.search(all_asst):
             source_counts["bps_direct"] += 1
         else:
             source_counts["chat_general"] += 1
 
-        for k, v in count_pii_hits(f"{user_txt}\n{asst_txt}").items():
+        for k, v in count_pii_hits("\n".join(all_turns)).items():
             pii_totals[k] += v
 
     tok_lens.sort()

@@ -284,7 +284,7 @@ def discover_province_domains(api_key: str) -> Dict[str, str]:
     url = f"{BASE_URL}/domain/type/prov/key/{api_key}/"
     res = fetch_json(url, timeout=20, retries=2)
     found: Dict[str, str] = {}
-    if res and isinstance(res.get("data"), list) and len(res["data"]) >= 2:
+    if res and isinstance(res.get("data"), list) and len(res["data"]) >= 2 and isinstance(res["data"][1], list):
         for item in res["data"][1]:
             raw_did = str(item.get("domain_id") or "").strip()
             if not raw_did:
@@ -501,7 +501,7 @@ def main() -> None:
                     if res and isinstance(res.get("data"), list) and len(res["data"]) >= 2:
                         if isinstance(res["data"][0], dict) and res["data"][0].get("pages"):
                             max_pages = min(args.brs_pages, int(res["data"][0]["pages"]))
-                        for item in res["data"][1]:
+                        for item in (res["data"][1] if isinstance(res["data"][1], list) else []):
                             brs_id = str(item.get("brs_id", "")).strip()
                             if not brs_id:
                                 continue
@@ -568,7 +568,7 @@ def main() -> None:
                     if res and isinstance(res.get("data"), list) and len(res["data"]) >= 2:
                         if isinstance(res["data"][0], dict) and res["data"][0].get("pages"):
                             max_pages = min(args.pub_pages, int(res["data"][0]["pages"]))
-                        for item in res["data"][1]:
+                        for item in (res["data"][1] if isinstance(res["data"][1], list) else []):
                             pub_id = str(item.get("pub_id", "")).strip()
                             if not pub_id:
                                 continue
@@ -641,7 +641,7 @@ def main() -> None:
                     if res and isinstance(res.get("data"), list) and len(res["data"]) >= 2:
                         if isinstance(res["data"][0], dict) and res["data"][0].get("pages"):
                             max_pages = min(args.ind_pages, int(res["data"][0]["pages"]))
-                        for item in res["data"][1]:
+                        for item in (res["data"][1] if isinstance(res["data"][1], list) else []):
                             iid = str(item.get("indicator_id") or item.get("id") or "").strip()
                             title = clean_html_text(item.get("title") or item.get("name"))
                             name = clean_html_text(item.get("name"))
@@ -662,7 +662,8 @@ def main() -> None:
                             if src_svy:
                                 parts.append(f"Sumber kegiatan: {src_svy}.")
                             body = " ".join(parts).strip()
-                            doc_id = f"bps_ind:{dom}:{iid or abs(hash(title))}"
+                            iid_fallback = hashlib.blake2b(title.encode("utf-8"), digest_size=6).hexdigest()
+                            doc_id = f"bps_ind:{dom}:{iid or iid_fallback}"
                             fam_id = f"ind:{dom}:{re.sub(r'[^a-z0-9]+', '_', title.lower()).strip('_')[:50]}"
                             if len(body) >= 35 and doc_id not in seen_ids:
                                 seen_ids.add(doc_id)
@@ -701,7 +702,7 @@ def main() -> None:
                     if res and isinstance(res.get("data"), list) and len(res["data"]) >= 2:
                         if isinstance(res["data"][0], dict) and res["data"][0].get("pages"):
                             max_pages = min(args.news_pages, int(res["data"][0]["pages"]))
-                        for item in res["data"][1]:
+                        for item in (res["data"][1] if isinstance(res["data"][1], list) else []):
                             nid = str(item.get("news_id") or "").strip()
                             if not nid:
                                 continue
@@ -757,14 +758,15 @@ def main() -> None:
             if res and isinstance(res.get("data"), list) and len(res["data"]) >= 2:
                 if isinstance(res["data"][0], dict) and res["data"][0].get("pages"):
                     max_g_pages = min(args.glosarium_pages, int(res["data"][0]["pages"]))
-                for item in res["data"][1]:
+                for item in (res["data"][1] if isinstance(res["data"][1], list) else []):
                     gid = str(item.get("id") or "").strip()
                     title = clean_html_text(item.get("title") or item.get("word"))
                     desc = clean_html_text(item.get("desc") or item.get("description"))
                     if not title or len(desc) < 15:
                         continue
                     body = f"Glosarium Statistik BPS: {title}. {desc}".strip()
-                    doc_id = f"bps_glos:{gid or abs(hash(title))}"
+                    gid_fallback = hashlib.blake2b(title.encode("utf-8"), digest_size=6).hexdigest()
+                    doc_id = f"bps_glos:{gid or gid_fallback}"
                     fam_id = f"glos:{re.sub(r'[^a-z0-9]+', '_', title.lower()).strip('_')[:50]}"
                     if len(body) >= 35 and doc_id not in seen_ids:
                         seen_ids.add(doc_id)
@@ -800,7 +802,7 @@ def main() -> None:
                     if res and isinstance(res.get("data"), list) and len(res["data"]) >= 2:
                         if isinstance(res["data"][0], dict) and res["data"][0].get("pages"):
                             max_pages = min(args.statictable_pages, int(res["data"][0]["pages"]))
-                        for item in res["data"][1]:
+                        for item in (res["data"][1] if isinstance(res["data"][1], list) else []):
                             tid = str(item.get("table_id") or item.get("id") or "").strip()
                             title = clean_html_text(item.get("title"))
                             subj = clean_html_text(item.get("subj") or "Statistik Resmi BPS")
@@ -843,15 +845,27 @@ def main() -> None:
             dom_label = DOMAIN_NAMES.get(dom, f"Domain {dom}")
             var_url = f"{BASE_URL}/list/model/var/domain/{dom}/lang/ind/page/1/key/{api_key}/"
             vres = fetch_json(var_url)
-            var_list = vres["data"][1] if (vres and isinstance(vres.get("data"), list) and len(vres["data"]) >= 2) else []
+            var_list = (
+                vres["data"][1]
+                if (vres and isinstance(vres.get("data"), list) and len(vres["data"]) >= 2 and isinstance(vres["data"][1], list))
+                else []
+            )
             for vitem in var_list[: args.dyn_vars]:
                 vid = str(vitem.get("var_id") or "").strip()
                 if not vid:
                     continue
                 th_url = f"{BASE_URL}/list/model/th/domain/{dom}/var/{vid}/lang/ind/key/{api_key}/"
                 thres = fetch_json(th_url)
-                th_rows = thres["data"][1] if (thres and isinstance(thres.get("data"), list) and len(thres["data"]) >= 2) else []
-                th_sorted = sorted(th_rows, key=lambda x: str(x.get("th") or x.get("th_id") or ""))[-3:]
+                th_rows = (
+                    thres["data"][1]
+                    if (thres and isinstance(thres.get("data"), list) and len(thres["data"]) >= 2 and isinstance(thres["data"][1], list))
+                    else []
+                )
+                def _th_sort_key(x: Dict[str, Any]) -> Tuple[int, str]:
+                    raw = str(x.get("th") or x.get("th_id") or "").strip()
+                    m = re.search(r"(\d+)", raw)
+                    return (int(m.group(1)), raw) if m else (0, raw)
+                th_sorted = sorted(th_rows, key=_th_sort_key)[-3:]
                 merged_payload: Optional[Dict[str, Any]] = None
                 for th_item in th_sorted:
                     th_id = str(th_item.get("th_id") or "").strip()

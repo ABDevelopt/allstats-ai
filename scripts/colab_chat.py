@@ -251,9 +251,12 @@ class AllstatsColabChat:
             repetition_penalty=self.repetition_penalty,
         )
         dt = time.perf_counter() - t0
-        marker = "<|assistant|>\n"
-        pos = full_out.rfind(marker)
-        reply = (full_out[pos + len(marker) :] if pos != -1 else full_out[len(prompt) :]).strip()
+        if full_out.startswith(prompt):
+            reply = full_out[len(prompt) :].strip()
+        else:
+            marker = "<|assistant|>\n"
+            pos = full_out.rfind(marker)
+            reply = (full_out[pos + len(marker) :] if pos != -1 else full_out).strip()
         if not reply:
             reply = "(model tidak menghasilkan token baru)"
         # Save clean user query in history so RAG snippets don't bloat later turns

@@ -360,6 +360,12 @@ def _build_conversation_anchors(
             ind2, dom2 = str(f2.get("indicator") or ""), str(f2.get("domain_label") or "Indonesia")
             if not ind1 or not ind2 or ind1 == ind2:
                 continue
+            try:
+                v1 = float(p1[-1][1])
+                v2 = float(p2[-1][1])
+                t1, t2 = str(p1[-1][0]), str(p2[-1][0])
+            except (TypeError, ValueError, IndexError):
+                continue
             u1 = f" {f1.get('unit')}" if f1.get("unit") else ""
             u2 = f" {f2.get('unit')}" if f2.get("unit") else ""
             anchors.append(
@@ -368,10 +374,10 @@ def _build_conversation_anchors(
                         {"role": "system", "content": SYSTEM_BPS},
                         {"role": "user", "content": "hai"},
                         {"role": "assistant", "content": "Hai! Saya Allstats AI. Indikator BPS apa yang sedang Anda cari?"},
-                        {"role": "user", "content": f"Berapa {ind1} di {dom1} periode {p1[-1][0]}?"},
-                        {"role": "assistant", "content": f"Nilai {ind1} di {dom1} pada {p1[-1][0]} adalah {p1[-1][1]:g}{u1}."},
-                        {"role": "user", "content": f"Sekarang ganti topik: berapa {ind2} di {dom2} periode {p2[-1][0]}?"},
-                        {"role": "assistant", "content": f"Untuk {ind2} di {dom2} pada periode {p2[-1][0]}, nilainya tercatat {p2[-1][1]:g}{u2}."},
+                        {"role": "user", "content": f"Berapa {ind1} di {dom1} periode {t1}?"},
+                        {"role": "assistant", "content": f"Nilai {ind1} di {dom1} pada {t1} adalah {v1:g}{u1}."},
+                        {"role": "user", "content": f"Sekarang ganti topik: berapa {ind2} di {dom2} periode {t2}?"},
+                        {"role": "assistant", "content": f"Untuk {ind2} di {dom2} pada periode {t2}, nilainya tercatat {v2:g}{u2}."},
                     ],
                     "source": "bps_dynamic_multiturn_switch",
                     "category": "bps",
@@ -490,8 +496,11 @@ def _build_local_code_pool(facts_rows: Optional[List[Dict[str, Any]]] = None) ->
         dom = str(f.get("domain_label") or "Indonesia").strip()
         if len(pts) < 2 or not ind:
             continue
-        vals = [round(float(v), 4) for _, v in pts]
-        periods = [str(p) for p, _ in pts]
+        try:
+            vals = [round(float(v), 4) for _, v in pts]
+            periods = [str(p) for p, _ in pts]
+        except (TypeError, ValueError):
+            continue
         if idx % 2 == 0:
             pool.append(
                 _make_sft(
@@ -793,18 +802,41 @@ def _load_hf_dpo_sources(need_n: int, seed: int) -> List[Dict[str, Any]]:
             ds = load_dataset(repo, split=split, streaming=True).shuffle(seed=seed, buffer_size=2000)
             cnt = 0
             for ex in ds:
-                prompt = str(ex.get("prompt") or "").strip()
-                if not prompt and isinstance(ex.get("chosen"), list) and len(ex["chosen"]) >= 2:
-                    first = ex["chosen"][0]
-                    if isinstance(first, dict):
-                        prompt = str(first.get("content") or "").strip()
+                prompt_msgs: Optional[List[Dict[str, str]]] = None
+                if isinstance(ex.get("chosen"), list) and len(ex["chosen"]) >= 2:
+                    hist: List[Dict[str, str]] = []
+                    has_sys = False
+                    for m in ex["chosen"][:-1]:
+                        if not isinstance(m, dict):
+                            continue
+                        role = str(m.get("role") or m.get("from") or "").strip().lower()
+                        content = str(m.get("content") or m.get("value") or "").strip()
+                        if not content:
+                            continue
+                        if role in ("human", "user"):
+                            role = "user"
+                        elif role in ("gpt", "assistant", "bot"):
+                            role = "assistant"
+                        elif role == "system":
+                            has_sys = True
+                        else:
+                            continue
+                        hist.append({"role": role, "content": content})
+                    if any(m["role"] == "user" for m in hist):
+                        if not has_sys:
+                            hist.insert(0, {"role": "system", "content": SYSTEM_BPS})
+                        prompt_msgs = hist
+                if prompt_msgs is None:
+                    prompt = str(ex.get("prompt") or "").strip()
+                    if prompt:
+                        prompt_msgs = [{"role": "system", "content": SYSTEM_BPS}, {"role": "user", "content": prompt}]
                 chosen = _extract_choice_text(ex.get("chosen"))
                 rejected = _extract_choice_text(ex.get("rejected"))
-                if not prompt or not chosen or not rejected or chosen == rejected:
+                if not prompt_msgs or not chosen or not rejected or chosen == rejected:
                     continue
                 pairs.append(
                     {
-                        "prompt_messages": [{"role": "system", "content": SYSTEM_BPS}, {"role": "user", "content": prompt}],
+                        "prompt_messages": prompt_msgs,
                         "chosen": chosen,
                         "rejected": rejected,
                         "source": repo.split("/")[-1],

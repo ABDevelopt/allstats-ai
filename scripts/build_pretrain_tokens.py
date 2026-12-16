@@ -104,6 +104,26 @@ def is_clean_indonesian_text(text: str, min_chars: int = 120) -> bool:
     return not _has_excessive_repetition(text)
 
 
+def is_clean_reasoning_text(text: str, min_chars: int = 80) -> bool:
+    if len(text) < min_chars:
+        return False
+    low = text[:2048].lower()
+    if any(m in low for m in _HTML_NOISE_MARKERS) or any(m in low for m in _BOILERPLATE_MARKERS):
+        return False
+    if low.count("http://") + low.count("https://") >= 5:
+        return False
+    sample = text[:512]
+    printable = sum(
+        1
+        for ch in sample
+        if ch.isalpha() or ch.isspace() or ch in ".,;:!?()-/%'\"0123456789+=*^_{}[]<>~$|\\"
+    )
+    alpha = sum(1 for ch in sample if ch.isalpha())
+    if (printable / len(sample)) < 0.85 or (alpha / len(sample)) < 0.30:
+        return False
+    return not _has_excessive_repetition(text)
+
+
 def is_clean_code_text(text: str, min_chars: int = 80) -> bool:
     if len(text) < min_chars:
         return False
@@ -194,7 +214,12 @@ def _iter_hf_source(
     for row in ds:
         txt = _extract_row_text(row, kind)
         doc_idx += 1
-        ok = is_clean_code_text(txt) if kind == "code" else is_clean_indonesian_text(txt)
+        if kind == "code":
+            ok = is_clean_code_text(txt)
+        elif kind == "reasoning":
+            ok = is_clean_reasoning_text(txt)
+        else:
+            ok = is_clean_indonesian_text(txt)
         if not ok:
             continue
         if max_chars_per_doc > 0 and len(txt) > max_chars_per_doc:

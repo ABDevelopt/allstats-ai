@@ -52,6 +52,14 @@ def build_from_dynamic_facts(
             pts = fct.get("points") or []
             if len(pts) < 2:
                 continue
+            try:
+                p1, v1 = str(pts[-2][0]), float(pts[-2][1])
+                p2, v2 = str(pts[-1][0]), float(pts[-1][1])
+                vals = [float(v) for _, v in pts]
+                max_pt = max(pts, key=lambda x: float(x[1]))
+                min_pt = min(pts, key=lambda x: float(x[1]))
+            except (TypeError, ValueError, IndexError):
+                continue
             count += 1
             if max_facts > 0 and count > max_facts:
                 break
@@ -65,13 +73,8 @@ def build_from_dynamic_facts(
             u_str = f" {unit}" if unit else ""
             cat_str = f" ({cat})" if cat else ""
 
-            p1, v1 = str(pts[-2][0]), float(pts[-2][1])
-            p2, v2 = str(pts[-1][0]), float(pts[-1][1])
             diff = v2 - v1
-            vals = [float(v) for _, v in pts]
             avg = sum(vals) / len(vals)
-            max_pt = max(pts, key=lambda x: float(x[1]))
-            min_pt = min(pts, key=lambda x: float(x[1]))
 
             pct_step = ""
             pct_json = None
