@@ -65,23 +65,61 @@ def _encode_batch_worker(texts: List[str]) -> List[List[int]]:
     return [_WORKER_TOK.encode(t, add_bos=True, add_eos=True) for t in texts]
 
 
+_HTML_NOISE_MARKERS = ("<!doctype", "<html", "<body", "</body>", "<script", "<style", "</div>")
+_BOILERPLATE_MARKERS = (
+    "accept all cookies",
+    "kebijakan cookie",
+    "halaman ini menggunakan cookie",
+    "all rights reserved",
+    "javascript is required",
+    "enable javascript",
+)
+
+
+def _has_excessive_repetition(text: str) -> bool:
+    lines = [ln.strip() for ln in text.splitlines() if len(ln.strip()) >= 12]
+    if len(lines) >= 6 and (len(set(lines)) / len(lines)) < 0.55:
+        return True
+    words = text[:1600].lower().split()
+    if len(words) >= 24:
+        trigrams = [(words[i], words[i + 1], words[i + 2]) for i in range(len(words) - 2)]
+        if (len(set(trigrams)) / len(trigrams)) < 0.45:
+            return True
+    return False
+
+
 def is_clean_indonesian_text(text: str, min_chars: int = 120) -> bool:
     if len(text) < min_chars:
         return False
-    # Fast ASCII/Latin Indonesian letter check; rejects binary/markup garbage without storing raw text.
+    low = text[:2048].lower()
+    if any(m in low for m in _HTML_NOISE_MARKERS) or any(m in low for m in _BOILERPLATE_MARKERS):
+        return False
+    if low.count("http://") + low.count("https://") >= 5:
+        return False
     sample = text[:512]
     printable = sum(1 for ch in sample if ch.isalpha() or ch.isspace() or ch in ".,;:!?()-/%'\"0123456789")
     alpha = sum(1 for ch in sample if ch.isalpha())
-    return (printable / len(sample)) >= 0.85 and (alpha / len(sample)) >= 0.45
+    if (printable / len(sample)) < 0.85 or (alpha / len(sample)) < 0.45:
+        return False
+    return not _has_excessive_repetition(text)
 
 
 def is_clean_code_text(text: str, min_chars: int = 80) -> bool:
     if len(text) < min_chars:
         return False
+    low = text[:1024].lower()
+    # Keep HTML markup out of code streams unless truly small examples; block minified JS/HTML dumps
+    if "<!doctype" in low or "<html" in low or "</body>" in low:
+        return False
+    lines = text[:2048].splitlines()
+    if lines:
+        avg_line = len(text[:2048]) / max(1, len(lines))
+        if avg_line > 180 or max((len(l) for l in lines), default=0) > 480:
+            return False
     sample = text[:512]
     printable = sum(1 for ch in sample if ch == "\n" or ch == "\t" or (32 <= ord(ch) <= 126))
     non_ws = sum(1 for ch in sample if not ch.isspace())
-    return (printable / len(sample)) >= 0.90 and non_ws >= 30
+    return (printable / len(sample)) >= 0.90 and non_ws >= 30 and not _has_excessive_repetition(text)
 
 
 def load_bps_token_chunks(
@@ -369,8 +407,15 @@ def build_streaming_tokens(args: argparse.Namespace) -> None:
                 if tok_k is not None:
                     state[tok_k] = int(state.get(tok_k, 0)) + stream_tok_added
                 elif args.bps_ratio > 0.0 and bps_chunks and stream_tok_added > 0:
-                    bps_budget = int(stream_tok_added * (args.bps_ratio / max(1e-6, 1.0 - args.bps_ratio)))
-                    append_bps_interleave(bps_budget)
+                    aux_ratio = (
+                        max(0.0, float(args.code_ratio))
+                        + max(0.0, float(args.edu_ratio))
+                        + max(0.0, float(args.reasoning_ratio))
+                    )
+                    id_share = max(0.05, 1.0 - float(args.bps_ratio) - aux_ratio)
+                    bps_budget = int(stream_tok_added * (float(args.bps_ratio) / id_share))
+                    rem_budget = max(0, int(args.target_tokens) - (int(state["tokens_written"]) + len(train_buf)))
+                    append_bps_interleave(min(bps_budget, rem_budget))
 
                 cur_train = int(state["tokens_written"]) + len(train_buf)
                 pass_tokens = cur_train - start_tokens

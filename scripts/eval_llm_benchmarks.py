@@ -310,7 +310,9 @@ def run_python_tests(code: str, tests: List[str], timeout_s: float = 2.5) -> boo
 
 
 def extract_last_number(text: str) -> Optional[float]:
-    cleaned = text.replace(",", "")
+    # Strip English thousands separators (e.g. 200,000) and convert Indonesian decimal commas (e.g. 25,0).
+    cleaned = re.sub(r"(?<=\d),(?=\d{3}(?!\d))", "", text)
+    cleaned = re.sub(r"(?<=\d),(?=\d{1,2}(?!\d))", ".", cleaned)
     nums = re.findall(r"-?\d+(?:\.\d+)?", cleaned)
     if not nums:
         return None
@@ -338,6 +340,11 @@ def generate_reply(
     )
     if out.startswith(full_prompt):
         return out[len(full_prompt) :].strip()
+    if chat_mode:
+        marker = "<|assistant|>\n"
+        pos = out.rfind(marker)
+        if pos != -1:
+            return out[pos + len(marker) :].strip()
     return out.strip()
 
 

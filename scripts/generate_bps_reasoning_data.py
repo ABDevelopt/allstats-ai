@@ -131,7 +131,10 @@ def build_from_dynamic_facts(
                         {"role": "system", "content": SYS_PROMPT},
                         {"role": "user", "content": q_cot},
                         {"role": "assistant", "content": a_cot},
-                    ]
+                    ],
+                    "source": "bps_stat_cot",
+                    "category": "reasoning",
+                    "lang": "id",
                 }
             )
 
@@ -155,7 +158,10 @@ def build_from_dynamic_facts(
                             {"role": "system", "content": SYS_PROMPT},
                             {"role": "user", "content": q_json},
                             {"role": "assistant", "content": json.dumps(payload_json, ensure_ascii=False)},
-                        ]
+                        ],
+                        "source": "bps_json_ifeval",
+                        "category": "bps",
+                        "lang": "id",
                     }
                 )
 
@@ -226,7 +232,10 @@ def build_ifeval_from_ontology(
                     {"role": "system", "content": SYS_PROMPT},
                     {"role": "user", "content": q},
                     {"role": "assistant", "content": a},
-                ]
+                ],
+                "source": "bps_ont_ifeval",
+                "category": "bps",
+                "lang": "id",
             }
         )
     return sft_rows

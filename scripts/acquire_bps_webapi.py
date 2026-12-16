@@ -286,10 +286,12 @@ def discover_province_domains(api_key: str) -> Dict[str, str]:
     found: Dict[str, str] = {}
     if res and isinstance(res.get("data"), list) and len(res["data"]) >= 2:
         for item in res["data"][1]:
-            did = str(item.get("domain_id") or "").strip().zfill(4)
+            raw_did = str(item.get("domain_id") or "").strip()
+            if not raw_did:
+                continue
+            did = raw_did.zfill(4)
             dname = clean_html_text(item.get("domain_name"))
-            if did:
-                found[did] = dname or f"Domain {did}"
+            found[did] = dname or f"Domain {did}"
     return found
 
 
@@ -316,8 +318,11 @@ def verbalize_dynamic_table(
 
     # Sort years chronologically when numeric labels are present
     def _yr_key(t: Dict[str, Any]) -> Tuple[int, str]:
-        lbl = str(t.get("label") or "")
-        return (int(lbl), lbl) if lbl.isdigit() else (0, lbl)
+        lbl = str(t.get("label") or "").strip()
+        if lbl.isdigit():
+            return (int(lbl), lbl)
+        m = re.search(r"\b(19\d{2}|20\d{2})\b", lbl)
+        return (int(m.group(1)), lbl) if m else (0, lbl)
 
     tahuns_sorted = sorted(tahuns, key=_yr_key)[-6:]
     prose_recs: List[Dict[str, Any]] = []

@@ -104,12 +104,51 @@ def _make_sft(
     }
 
 
+_BAD_SFT_MARKERS = (
+    "<!doctype",
+    "<html",
+    "<body",
+    "</body>",
+    "<script",
+    "saya adalah model bahasa ai",
+    "sebagai model bahasa ai",
+    "as an ai language model",
+    "as a large language model",
+)
+
+
+def _is_clean_sft_messages(msgs: List[Dict[str, str]]) -> bool:
+    if len(msgs) < 2:
+        return False
+    total_chars = 0
+    asst_found = False
+    for m in msgs:
+        txt = str(m.get("content") or "").strip()
+        total_chars += len(txt)
+        low = txt.lower()
+        if any(bad in low for bad in _BAD_SFT_MARKERS):
+            return False
+        if m.get("role") == "assistant":
+            asst_found = True
+            if len(txt) < 4:
+                return False
+            # Reject unclosed markdown code blocks (truncated snippets)
+            if txt.count("```") % 2 != 0:
+                return False
+            words = low[:1400].split()
+            if len(words) >= 24:
+                trigrams = [(words[i], words[i + 1], words[i + 2]) for i in range(len(words) - 2)]
+                if (len(set(trigrams)) / len(trigrams)) < 0.45:
+                    return False
+    return asst_found and 12 <= total_chars <= 3600
+
+
 def _dedup_sft(rows: Iterable[Dict[str, Any]]) -> List[Dict[str, Any]]:
     seen: set[str] = set()
     out: List[Dict[str, Any]] = []
     for row in rows:
         msgs = row.get("messages")
-        if not isinstance(msgs, list) or len(msgs) < 2:
+        if not isinstance(msgs, list) or not _is_clean_sft_messages(msgs):
             continue
         sig_src = "\n".join(f"{m.get('role')}:{m.get('content')}" for m in msgs[-2:])
         digest = hashlib.blake2b(sig_src.encode("utf-8", errors="ignore"), digest_size=12).hexdigest()
@@ -150,7 +189,14 @@ def _build_bps_sft_pool(
         sentences = [s.strip() for s in re.split(r"(?<=[.!?])\s+", text) if len(s.strip()) > 20]
         summary = " ".join(sentences[:3]) if sentences else text[:420]
 
-        mode = idx % 4
+        abstain_targets = [
+            ("tingkat kemiskinan Kabupaten Atlantis tahun 2045", "tahun 2045"),
+            ("indeks ekspor antariksa Indonesia tahun 2099", "tahun 2099"),
+            ("jumlah penduduk Pulau Fiktif X pada sensus 1901", "sensus 1901"),
+            ("angka pengangguran Provinsi Nusantara Timur tahun 2050", "tahun 2050"),
+            ("produksi komoditas hipotetis Y tahun 2038", "tahun 2038"),
+        ]
+        mode = idx % 5
         if mode == 0:
             pool.append(
                 _make_sft(
@@ -179,12 +225,22 @@ def _build_bps_sft_pool(
                     "bps",
                 )
             )
-        else:
-            # Grounded negative/abstain example so model refuses to invent missing figures
+        elif mode == 3:
             pool.append(
                 _make_sft(
-                    f"Berdasarkan cuplikan BPS berikut saja, sebutkan nilai pasti untuk indikator X tahun 2099:\n\n{snippet[:600]}\n\nJika tidak tercantum, nyatakan secara jujur bahwa data tersebut tidak tersedia pada cuplikan.",
-                    "Berdasarkan cuplikan yang diberikan, informasi atau angka untuk indikator tersebut pada tahun 2099 tidak tercantum sehingga tidak dapat dipastikan.",
+                    f"Apa penjelasan inti mengenai '{title}' berdasarkan rujukan resmi BPS berikut?\n\n{snippet}",
+                    summary,
+                    "bps_corpus_explain",
+                    "bps",
+                )
+            )
+        else:
+            # Grounded negative/abstain example with varied non-existent indicators/years
+            fake_q, fake_tag = abstain_targets[idx % len(abstain_targets)]
+            pool.append(
+                _make_sft(
+                    f"Berdasarkan cuplikan BPS berikut saja, sebutkan nilai pasti untuk {fake_q}:\n\n{snippet[:600]}\n\nJika tidak tercantum, nyatakan secara jujur bahwa data tersebut tidak tersedia pada cuplikan.",
+                    f"Berdasarkan cuplikan yang diberikan, informasi atau angka untuk {fake_tag} tersebut tidak tercantum sehingga tidak dapat dipastikan.",
                     "bps_abstain_grounded",
                     "bps",
                 )
@@ -329,31 +385,49 @@ def _build_local_reasoning_pool(facts_rows: List[Dict[str, Any]], reasoning_rows
     pool: List[Dict[str, Any]] = []
     for r in reasoning_rows:
         src = str(r.get("source") or "")
-        if "cot" in src or "math" in src or "reason" in src:
-            msgs = _norm_messages(r.get("messages"), SYSTEM_BPS)
-            if msgs:
-                pool.append({"messages": msgs, "source": src, "category": "reasoning", "lang": "id"})
+        cat = str(r.get("category") or "")
+        msgs = _norm_messages(r.get("messages"), SYSTEM_BPS)
+        if not msgs:
+            continue
+        asst_txt = msgs[-1].get("content", "")
+        if cat == "reasoning" or "cot" in src or "math" in src or "reason" in src or "Langkah perhitungan:" in asst_txt:
+            pool.append({"messages": msgs, "source": src or "bps_stat_cot", "category": "reasoning", "lang": "id"})
 
-    # Deterministic quantitative statistical CoT templates
-    samples = [
-        (1000, 58, "Sebuah kabupaten memiliki 1.000 ribu angkatan kerja dan 58 ribu pengangguran terbuka. Hitung TPT langkah demi langkah."),
-        (14500, 15225, "PDRB harga konstan meningkat dari Rp 14.500 miliar menjadi Rp 15.225 miliar dalam setahun. Hitung laju pertumbuhan ekonominya langkah demi langkah."),
-        (125.0, 130.0, "Indeks Harga Konsumen (IHK) naik dari 125,0 pada bulan yang sama tahun lalu menjadi 130,0 pada bulan ini. Hitung inflasi tahunan (YoY)."),
-        (2800000, 210000, "Jumlah penduduk miskin adalah 210.000 jiwa dari total 2.800.000 penduduk. Hitung persentase penduduk miskin (P0)."),
-    ]
-    for idx, (a, b, q) in enumerate(samples):
-        if idx == 0:
-            ans = f"Langkah 1: Rumus TPT = (Pengangguran / Angkatan Kerja) x 100%.\nLangkah 2: Hitung ({b} / {a}) x 100% = {(b / a) * 100:.2f}%.\nKesimpulan: TPT adalah {(b / a) * 100:.2f}%."
-        elif idx == 1:
-            g = ((b - a) / a) * 100.0
-            ans = f"Langkah 1: Selisih PDRB = {b} - {a} = {b - a}.\nLangkah 2: Pertumbuhan = ({b - a} / {a}) x 100% = {g:.2f}%.\nKesimpulan: Laju pertumbuhan ekonomi adalah {g:.2f}%."
-        elif idx == 2:
-            inf = ((b - a) / a) * 100.0
-            ans = f"Langkah 1: Inflasi YoY = ((IHK_t - IHK_{{t-12}}) / IHK_{{t-12}}) x 100%.\nLangkah 2: (({b} - {a}) / {a}) x 100% = {inf:.2f}%.\nKesimpulan: Inflasi tahunan sebesar {inf:.2f}%."
-        else:
-            p0 = (b / a) * 100.0
-            ans = f"Langkah 1: P0 = (Penduduk Miskin / Total Penduduk) x 100%.\nLangkah 2: ({b} / {a}) x 100% = {p0:.2f}%.\nKesimpulan: Persentase penduduk miskin (P0) adalah {p0:.2f}%."
-        pool.append(_make_sft(q, ans, "local_stat_cot", "reasoning"))
+    # Parameterized deterministic Indonesian statistical CoT exercises
+    for k in range(1, 21):
+        ak = 800 + k * 75
+        unemp = 32 + k * 5
+        tpt = (unemp / ak) * 100.0
+        pool.append(
+            _make_sft(
+                f"Wilayah contoh {k} mencatat {ak:,} ribu angkatan kerja dan {unemp:,} ribu pengangguran terbuka. Hitung TPT langkah demi langkah.",
+                f"Langkah 1: TPT = (Pengangguran / Angkatan Kerja) x 100%.\nLangkah 2: ({unemp} / {ak}) x 100% = {tpt:.2f}%.\nKesimpulan: TPT sebesar {tpt:.2f}%.",
+                "local_stat_cot_tpt",
+                "reasoning",
+            )
+        )
+        ihk0 = 110.0 + k * 1.5
+        ihk1 = ihk0 + 2.5 + (k % 4) * 0.6
+        inf = ((ihk1 - ihk0) / ihk0) * 100.0
+        pool.append(
+            _make_sft(
+                f"IHK bulan ini naik dari {ihk0:.1f} tahun lalu menjadi {ihk1:.1f}. Hitung inflasi tahunan (YoY) secara rinci.",
+                f"Langkah 1: Selisih IHK = {ihk1:.1f} - {ihk0:.1f} = {ihk1 - ihk0:.2f}.\nLangkah 2: Inflasi YoY = ({ihk1 - ihk0:.2f} / {ihk0:.1f}) x 100% = {inf:.2f}%.\nKesimpulan: Inflasi tahunan sebesar {inf:.2f}%.",
+                "local_stat_cot_yoy",
+                "reasoning",
+            )
+        )
+        tot_p = 1_500_000 + k * 120_000
+        poor_p = 90_000 + k * 8_500
+        p0 = (poor_p / tot_p) * 100.0
+        pool.append(
+            _make_sft(
+                f"Dari total {tot_p:,} penduduk, tercatat {poor_p:,} jiwa berada di bawah Garis Kemiskinan. Hitung persentase penduduk miskin (P0).",
+                f"Langkah 1: P0 = (Penduduk Miskin / Total Penduduk) x 100%.\nLangkah 2: ({poor_p} / {tot_p}) x 100% = {p0:.2f}%.\nKesimpulan: P0 adalah {p0:.2f}%.",
+                "local_stat_cot_p0",
+                "reasoning",
+            )
+        )
     return pool
 
 
@@ -373,27 +447,77 @@ def _build_local_instruction_pool() -> List[Dict[str, Any]]:
     return [_make_sft(q, a, "local_instruction_id", "instruction") for q, a in items]
 
 
-def _build_local_code_pool() -> List[Dict[str, Any]]:
+def _build_local_code_pool(facts_rows: Optional[List[Dict[str, Any]]] = None) -> List[Dict[str, Any]]:
     items = [
         ("Tulis fungsi Python untuk menghitung laju inflasi Year-on-Year dari IHK bulan berjalan dan IHK tahun lalu, lengkap dengan penjagaan pembagian nol.",
          "```python\ndef hitung_inflasi_yoy(ihk_sekarang: float, ihk_tahun_lalu: float) -> float:\n"
          "    if ihk_tahun_lalu <= 0:\n"
          "        raise ValueError('IHK tahun lalu harus lebih besar dari nol')\n"
          "    return ((ihk_sekarang - ihk_tahun_lalu) / ihk_tahun_lalu) * 100.0\n```"),
+        ("Buat fungsi Python untuk menghitung rata-rata dari list angka.",
+         "```python\ndef rata_rata(data: list[float]) -> float:\n"
+         "    if not data:\n"
+         "        raise ValueError('List tidak boleh kosong')\n"
+         "    return sum(data) / len(data)\n```"),
         ("Tulis query SQL untuk menghitung rata-rata TPT per provinsi pada tahun 2025 dengan mengurutkan dari tertinggi.",
          "```sql\nSELECT kode_prov, ROUND(AVG(tpt_persen), 2) AS rata_tpt\nFROM indikator_ketenagakerjaan\nWHERE tahun = 2025\nGROUP BY kode_prov\nORDER BY rata_tpt DESC;\n```"),
         ("Tulis fungsi Rust sederhana untuk menghitung Tingkat Pengangguran Terbuka (TPT) yang aman terhadap pembagi nol.",
          "```rust\npub fn compute_tpt(unemployed: f64, labor_force: f64) -> Option<f64> {\n"
-         "    if labor_force <= 0.0 || unemployed < 0.0 {\n"
-         "        return None;\n"
-         "    }\n"
+         "    if labor_force <= 0.0 || unemployed < 0.0 {\n        return None;\n    }\n"
          "    Some((unemployed / labor_force) * 100.0)\n}\n```"),
         ("Tulis kode Python pandas untuk menghitung pangsa (share) masing-masing sektor terhadap total PDRB.",
          "```python\nimport pandas as pd\n\ndef tambah_share_pdrb(df: pd.DataFrame, col_nilai: str = 'pdrb') -> pd.DataFrame:\n"
          "    out = df.copy()\n    total = out[col_nilai].sum()\n"
          "    out['share_persen'] = (out[col_nilai] / total) * 100.0 if total else 0.0\n    return out\n```"),
+        ("Tulis fungsi Python untuk mendeteksi outlier menggunakan metode IQR (Interquartile Range).",
+         "```python\ndef deteksi_outlier_iqr(xs: list[float]) -> list[float]:\n"
+         "    s = sorted(xs)\n    n = len(s)\n    if n < 4:\n        return []\n"
+         "    q1, q3 = s[n // 4], s[(3 * n) // 4]\n    iqr = q3 - q1\n"
+         "    lo, hi = q1 - 1.5 * iqr, q3 + 1.5 * iqr\n    return [v for v in xs if v < lo or v > hi]\n```"),
+        ("Tulis query SQL untuk menggabungkan tabel publikasi dengan tabel domain lalu menghitung jumlah publikasi per provinsi.",
+         "```sql\nSELECT d.kode_domain, d.nama_wilayah, COUNT(p.id_pub) AS total_publikasi\n"
+         "FROM domain_bps d\nLEFT JOIN publikasi_bps p ON d.kode_domain = p.kode_domain\n"
+         "GROUP BY d.kode_domain, d.nama_wilayah\nORDER BY total_publikasi DESC;\n```"),
+        ("Tulis skrip Python untuk membaca file JSONL menjadi list dictionary sambil melewati baris kosong.",
+         "```python\nimport json\nfrom pathlib import Path\n\ndef baca_jsonl(path: str) -> list[dict]:\n"
+         "    rows = []\n    with Path(path).open('r', encoding='utf-8') as f:\n"
+         "        for line in f:\n            s = line.strip()\n            if s:\n                rows.append(json.loads(s))\n    return rows\n```"),
     ]
-    return [_make_sft(q, a, "local_code_stat", "code", system_text=SYSTEM_CODE) for q, a in items]
+    pool = [_make_sft(q, a, "local_code_stat", "code", system_text=SYSTEM_CODE) for q, a in items]
+    for idx, f in enumerate((facts_rows or [])[:1500]):
+        pts = f.get("points") or []
+        ind = str(f.get("indicator") or "").strip()
+        dom = str(f.get("domain_label") or "Indonesia").strip()
+        if len(pts) < 2 or not ind:
+            continue
+        vals = [round(float(v), 4) for _, v in pts]
+        periods = [str(p) for p, _ in pts]
+        if idx % 2 == 0:
+            pool.append(
+                _make_sft(
+                    f"Tulis skrip Python untuk menghitung rata-rata serta perubahan {ind} ({dom}) pada periode {periods}.",
+                    f"```python\nperiode = {periods!r}\nnilai = {vals!r}\n"
+                    f"rata2 = sum(nilai) / len(nilai)\nperubahan = nilai[-1] - nilai[-2]\n"
+                    f"print(f'Rata-rata={{rata2:.2f}}, Perubahan={{perubahan:+.2f}}')\n```",
+                    "local_code_bps_python",
+                    "code",
+                    system_text=SYSTEM_CODE,
+                )
+            )
+        else:
+            ind_sql = ind.replace("'", "''")
+            dom_sql = dom.replace("'", "''")
+            pool.append(
+                _make_sft(
+                    f"Tulis query SQL untuk mengambil tren nilai indikator '{ind}' pada domain '{dom}' berurutan menurut tahun.",
+                    f"```sql\nSELECT tahun, nilai\nFROM data_dinamis_bps\n"
+                    f"WHERE indikator = '{ind_sql}' AND wilayah = '{dom_sql}'\nORDER BY tahun ASC;\n```",
+                    "local_code_bps_sql",
+                    "code",
+                    system_text=SYSTEM_CODE,
+                )
+            )
+    return pool
 
 
 def _load_hf_sft_sources(
@@ -705,7 +829,7 @@ def build_mixes(args: argparse.Namespace) -> Dict[str, Any]:
     bps_sft = _dedup_sft(_build_bps_sft_pool(bps_rows, reasoning_rows, facts_rows, rng))
     local_reason = _build_local_reasoning_pool(facts_rows, reasoning_rows)
     local_instr = _build_local_instruction_pool()
-    local_code = _build_local_code_pool()
+    local_code = _build_local_code_pool(facts_rows)
 
     q_bps = int(round(args.target_sft * 0.35))
     q_reason = int(round(args.target_sft * 0.25))
@@ -722,31 +846,35 @@ def build_mixes(args: argparse.Namespace) -> Dict[str, Any]:
     instr_pool = _dedup_sft(local_instr + hf_instr)
     code_pool = _dedup_sft(local_code + hf_code)
 
+    def _fill_cat_with_en_cap(pool: List[Dict[str, Any]], quota: int, en_limit: int) -> List[Dict[str, Any]]:
+        if not pool or quota <= 0:
+            return []
+        id_rows = [r for r in pool if r.get("lang") != "en"]
+        en_rows = [r for r in pool if r.get("lang") == "en"]
+        take_en = min(en_limit, quota) if en_rows else 0
+        # Reserve EN allowance without letting EN consume the category quota beyond its share
+        if id_rows:
+            picked_en = _fill_quota(en_rows, take_en, rng) if take_en > 0 else []
+            need_id = max(0, quota - len(picked_en))
+            picked_id = _fill_quota(id_rows, need_id, rng)
+            return picked_en + picked_id
+        return _fill_quota(pool, min(quota, en_limit if en_rows else quota), rng)
+
+    en_cap = int(args.target_sft * EN_RATIO_CAP)
+    en_reason = int(en_cap * 0.50)
+    en_code = int(en_cap * 0.40)
+    en_instr = max(0, en_cap - en_reason - en_code)
+
     anchor_pool = _build_conversation_anchors(facts_rows, rng)
     anchor_quota = min(q_bps, min(480, max(12, args.target_sft // 300)))
     sel_anchors = _fill_quota(anchor_pool, anchor_quota, rng)
     sel_bps = sel_anchors + _fill_quota(bps_sft, max(0, q_bps - len(sel_anchors)), rng)
-    sel_reason = _fill_quota(reason_pool, q_reason, rng)
-    sel_instr = _fill_quota(instr_pool, q_instr, rng)
-    sel_code = _fill_quota(code_pool, q_code, rng)
+    sel_reason = _fill_cat_with_en_cap(reason_pool, q_reason, en_reason)
+    sel_instr = _fill_cat_with_en_cap(instr_pool, q_instr, en_instr)
+    sel_code = _fill_cat_with_en_cap(code_pool, q_code, en_code)
 
-    combined = sel_bps + sel_reason + sel_instr + sel_code
-
-    # Enforce strict <= 30% English ratio across the final SFT mix
-    en_cap = int(args.target_sft * EN_RATIO_CAP)
-    id_backup = _dedup_sft(bps_sft + local_reason + local_instr)
-    en_count = 0
-    enforced_sft: List[Dict[str, Any]] = []
-    for row in combined:
-        if row.get("lang") == "en":
-            if en_count < en_cap:
-                en_count += 1
-                enforced_sft.append(row)
-            elif id_backup:
-                enforced_sft.append(rng.choice(id_backup))
-        else:
-            enforced_sft.append(row)
-
+    enforced_sft = sel_bps + sel_reason + sel_instr + sel_code
+    id_backup = _dedup_sft(bps_sft + local_reason + local_instr + local_code)
     while len(enforced_sft) < args.target_sft and id_backup:
         enforced_sft.append(rng.choice(id_backup))
     enforced_sft = enforced_sft[: args.target_sft]
