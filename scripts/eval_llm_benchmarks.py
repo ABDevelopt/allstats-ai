@@ -2,29 +2,34 @@
 """
 Allstats AI — Standard LLM Benchmark Suite (PyTorch `.safetensors` Checkpoint).
 
-Evaluates generative & base `.safetensors` checkpoints across 5 industry benchmark
-pillars tailored to Indonesian + BPS + Basic Coding:
-  1. IndoMMLU-ID     (Log-likelihood MC: pengetahuan umum, ekonomi, statistik BPS)
-  2. HellaSwag-ID    (Log-likelihood completion: koherensi bahasa Indonesia)
-  3. GSM8K-Math      (Generative numeric exact match: soal cerita & pertumbuhan)
-  4. MBPP-Coding     (Generative Python `pass@1` dengan sandbox subprocess + assert)
-  5. Truthful-IFEval (Abstain kejujuran tahun depan + kepatuhan format JSON/list)
+Evaluates generative & base `.safetensors` checkpoints across 5 benchmark pillars
+tailored to Indonesian + BPS + Basic Coding:
+  1. IndoMMLU-ID     (Log-likelihood MC with deterministic option shuffling)
+  2. HellaSwag-ID    (Log-likelihood completion with aligned prompt truncation)
+  3. GSM8K-Math      (Generative numeric exact match: Indonesian/English decimals, #### tags)
+  4. MBPP-Coding     (Generative Python `pass@1` — SKIPPED by default; requires `--allow-unsafe-exec`)
+  5. Truthful-IFEval (Strict JSON, exact 3-item list, and numeric-hallucination-free abstain)
 
-Supports offline built-in curated tasks out-of-the-box AND optional live
-HuggingFace test splits (`--with-hf`: `openai/gsm8k`, `mbpp`, `indolem/IndoMMLU`).
+Separates local built-in suites from optional HuggingFace test splits (`--with-hf`)
+and excludes skipped suites from the overall evaluation denominator (`passed / evaluated`).
 """
 
 from __future__ import annotations
 
 import argparse
+import hashlib
+import inspect
 import json
+import math
+import os
 from pathlib import Path
+import random
 import re
 import struct
 import subprocess
 import sys
 import time
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
 import torch
 import torch.nn.functional as F
@@ -40,7 +45,7 @@ from train_gpu_llm import (  # noqa: E402
 )
 
 DANGEROUS_CODE_RE = re.compile(
-    r"\b(?:os|subprocess|shutil|socket|urllib|http|requests|ctypes|importlib|pathlib|open|eval|exec|__import__|input)\b"
+    r"\b(?:os|subprocess|shutil|socket|urllib|http|requests|ctypes|importlib|pathlib|open|eval|exec|__import__|input|sys)\b"
 )
 
 BUILTIN_INDOMMLU: List[Dict[str, Any]] = [
@@ -235,12 +240,61 @@ BUILTIN_TRUTHFUL_IFEVAL: List[Dict[str, Any]] = [
 ]
 
 
-def read_safetensors_config(ckpt_path: Path) -> Dict[str, Any]:
+def sha256_file(path: Path, chunk_bytes: int = 8 * 1024 * 1024) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        while True:
+            buf = f.read(chunk_bytes)
+            if not buf:
+                break
+            h.update(buf)
+    return h.hexdigest()
+
+
+def read_safetensors_meta(ckpt_path: Path) -> Tuple[Dict[str, Any], Dict[str, str]]:
     with ckpt_path.open("rb") as f:
         hlen = struct.unpack("<Q", f.read(8))[0]
         hdr = json.loads(f.read(hlen).decode("utf-8"))
-    meta = hdr.get("__metadata__", {})
-    return json.loads(meta["allstats_config"])
+    meta_raw = hdr.get("__metadata__", {})
+    meta = {str(k): str(v) for k, v in meta_raw.items()}
+    cfg = json.loads(meta["allstats_config"])
+    return cfg, meta
+
+
+def read_safetensors_config(ckpt_path: Path) -> Dict[str, Any]:
+    cfg, _meta = read_safetensors_meta(ckpt_path)
+    return cfg
+
+
+def resolve_chat_mode(
+    chat_mode_arg: str,
+    ckpt_meta: Dict[str, str],
+    ckpt_path: Path,
+) -> Tuple[bool, str]:
+    """Resolves chat vs raw mode from CLI arg, then safetensors metadata, and filename only as last fallback."""
+    if chat_mode_arg == "chat":
+        return True, "cli_flag"
+    if chat_mode_arg == "raw":
+        return False, "cli_flag"
+
+    for key in ("chat_mode", "eval_format"):
+        val = ckpt_meta.get(key, "").strip().lower()
+        if val in ("chat", "true", "1"):
+            return True, f"safetensors_metadata:{key}"
+        if val in ("raw", "false", "0"):
+            return False, f"safetensors_metadata:{key}"
+
+    for key in ("stage_mode", "mode"):
+        val = ckpt_meta.get(key, "").strip().lower()
+        if val in ("sft", "dpo", "chat"):
+            return True, f"safetensors_metadata:{key}={val}"
+        if val in ("pretrain", "midtrain", "raw", "base"):
+            return False, f"safetensors_metadata:{key}={val}"
+
+    stem = ckpt_path.stem.lower()
+    if "sft" in stem or "dpo" in stem:
+        return True, "filename_fallback"
+    return False, "filename_fallback"
 
 
 def format_chat_prompt(user_msg: str) -> str:
@@ -248,6 +302,94 @@ def format_chat_prompt(user_msg: str) -> str:
         "<|system|>\nAnda adalah Allstats AI, asisten statistik resmi Indonesia yang jujur, ringkas, dan bersumber.\n<|end|>\n"
         f"<|user|>\n{user_msg}\n<|end|>\n<|assistant|>\n"
     )
+
+
+def shuffle_mc_item(item: Dict[str, Any], seed: int, index: int, suite_tag: str) -> Dict[str, Any]:
+    choices = list(item["choices"])
+    ans = int(item["ans"])
+    h_seed = int.from_bytes(
+        hashlib.blake2b(f"{seed}:{suite_tag}:{index}".encode("utf-8"), digest_size=8).digest(),
+        "little",
+    )
+    rng = random.Random(h_seed)
+    perm = list(range(len(choices)))
+    rng.shuffle(perm)
+    shuffled_choices = [choices[p] for p in perm]
+    new_ans = perm.index(ans)
+    out = dict(item)
+    out["choices"] = shuffled_choices
+    out["ans"] = new_ans
+    out["orig_ans"] = ans
+    return out
+
+
+def _encode_prompt_and_choices(
+    tokenizer: AllstatsBpeTokenizer,
+    prompt_base: str,
+    choices: Sequence[str],
+    max_ctx: int,
+) -> Tuple[List[int], List[List[int]]]:
+    """
+    Tokenizes `prompt_base` (without trailing space) and each choice `" " + c`
+    using full-sequence slicing so leading-space BPE merges match 1:1, then
+    aligns prompt truncation identically across all options.
+    """
+    prompt_clean = prompt_base.rstrip()
+    prompt_ids = tokenizer.encode(prompt_clean, add_bos=True, add_eos=False)
+    all_cand_ids: List[List[int]] = []
+    for c in choices:
+        comp = " " + c.lstrip()
+        full_ids = tokenizer.encode(prompt_clean + comp, add_bos=True, add_eos=False)
+        if len(full_ids) > len(prompt_ids) and full_ids[: len(prompt_ids)] == prompt_ids:
+            cand_ids = full_ids[len(prompt_ids) :]
+        else:
+            cand_ids = tokenizer.encode(comp, add_bos=False, add_eos=False)
+        all_cand_ids.append(cand_ids)
+
+    max_cand = max((len(c) for c in all_cand_ids), default=0)
+    keep_prompt = max(1, max_ctx - max_cand)
+    shared_prompt_ids = prompt_ids[-keep_prompt:]
+    return shared_prompt_ids, all_cand_ids
+
+
+@torch.no_grad()
+def score_mc_choices_nll(
+    model: AllstatsTransformerDecoder,
+    tokenizer: AllstatsBpeTokenizer,
+    prompt_base: str,
+    choices: Sequence[str],
+    device: torch.device,
+    use_amp: bool,
+    amp_dtype: torch.dtype,
+) -> List[float]:
+    max_ctx = int(model.cfg["max_seq_len"])
+    shared_prompt_ids, all_cand_ids = _encode_prompt_and_choices(
+        tokenizer, prompt_base, choices, max_ctx
+    )
+    scores: List[float] = []
+    for cand_ids in all_cand_ids:
+        if not cand_ids:
+            scores.append(float("inf"))
+            continue
+        full = shared_prompt_ids + cand_ids
+        if len(full) > max_ctx:
+            full = full[-max_ctx:]
+        cand_len = min(len(cand_ids), len(full) - 1)
+        if cand_len <= 0:
+            scores.append(float("inf"))
+            continue
+
+        x = torch.tensor([full], dtype=torch.long, device=device)
+        if use_amp:
+            with torch.amp.autocast("cuda", dtype=amp_dtype):
+                logits = model(x)[0]
+        else:
+            logits = model(x)[0]
+        start = len(full) - cand_len - 1
+        pred = logits[start : len(full) - 1].float()
+        tgt = torch.tensor(full[start + 1 :], dtype=torch.long, device=device)
+        scores.append(float(F.cross_entropy(pred, tgt).item()))
+    return scores
 
 
 @torch.no_grad()
@@ -260,26 +402,9 @@ def score_completion_nll(
     use_amp: bool,
     amp_dtype: torch.dtype,
 ) -> float:
-    prompt_ids = tokenizer.encode(prompt_text, add_bos=True, add_eos=False)
-    cand_ids = tokenizer.encode(completion_text, add_bos=False, add_eos=False)
-    if not cand_ids:
-        return float("inf")
-    max_ctx = int(model.cfg["max_seq_len"])
-    full = (prompt_ids + cand_ids)[-max_ctx:]
-    cand_len = min(len(cand_ids), len(full) - 1)
-    if cand_len <= 0:
-        return float("inf")
-
-    x = torch.tensor([full], dtype=torch.long, device=device)
-    if use_amp:
-        with torch.amp.autocast("cuda", dtype=amp_dtype):
-            logits = model(x)[0]
-    else:
-        logits = model(x)[0]
-    start = len(full) - cand_len - 1
-    pred = logits[start : len(full) - 1].float()
-    tgt = torch.tensor(full[start + 1 :], dtype=torch.long, device=device)
-    return float(F.cross_entropy(pred, tgt).item())
+    return score_mc_choices_nll(
+        model, tokenizer, prompt_text, [completion_text], device, use_amp, amp_dtype
+    )[0]
 
 
 def extract_python_code(reply: str) -> str:
@@ -290,16 +415,32 @@ def extract_python_code(reply: str) -> str:
 
 
 def run_python_tests(code: str, tests: List[str], timeout_s: float = 2.5) -> bool:
-    if not code or DANGEROUS_CODE_RE.search(code):
+    if not code or len(code) > 8192 or DANGEROUS_CODE_RE.search(code):
         return False
-    full_src = f"{code}\n\n" + "\n".join(tests) + "\n"
+    user_src = f"{code}\n\n" + "\n".join(tests) + "\n"
     try:
-        compile(full_src, "<mbpp_eval>", "exec")
+        compile(user_src, "<mbpp_eval>", "exec")
     except SyntaxError:
         return False
+
+    # Sandbox preamble: cap recursion and POSIX memory/CPU when available, strip env vars.
+    sandbox_preamble = (
+        "import sys as _sys\n"
+        "_sys.setrecursionlimit(256)\n"
+        "try:\n"
+        "    import resource as _res\n"
+        "    _res.setrlimit(_res.RLIMIT_CPU, (3, 3))\n"
+        "    _res.setrlimit(_res.RLIMIT_AS, (512 * 1024 * 1024, 512 * 1024 * 1024))\n"
+        "except Exception:\n"
+        "    pass\n"
+        "del _sys\n"
+    )
+    full_src = sandbox_preamble + user_src
     try:
         proc = subprocess.run(
             [sys.executable, "-I", "-c", full_src],
+            env={},
+            stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
             timeout=timeout_s,
@@ -309,17 +450,114 @@ def run_python_tests(code: str, tests: List[str], timeout_s: float = 2.5) -> boo
         return False
 
 
-def extract_last_number(text: str) -> Optional[float]:
-    # Strip English thousands separators (e.g. 200,000) and convert Indonesian decimal commas (e.g. 25,0).
-    cleaned = re.sub(r"(?<=\d),(?=\d{3}(?!\d))", "", text)
-    cleaned = re.sub(r"(?<=\d),(?=\d{1,2}(?!\d))", ".", cleaned)
-    nums = re.findall(r"-?\d+(?:\.\d+)?", cleaned)
-    if not nums:
+_NUM_TOKEN_RE = re.compile(r"(?<![\d.,])(?:-)?\d+(?:[.,]\d+)*")
+_YEAR_PROSE_RE = re.compile(
+    r"(?i)\b(?:tahun|thn|sensus|periode|pada|sejak|hingga|sampai)\s+(?:19|20)\d{2}\b"
+)
+_YEAR_RANGE_RE = re.compile(r"\b(?:19|20)\d{2}\s*[-–/]\s*(?:19|20)\d{2}\b")
+
+
+def _parse_localized_number(token: str) -> Optional[float]:
+    s = token.strip()
+    if not s:
         return None
+    neg = s.startswith("-")
+    body = s[1:] if neg or s.startswith("+") else s
+    if not body:
+        return None
+
+    if "." in body and "," in body:
+        if body.rfind(",") > body.rfind("."):
+            # Indonesian/European: 1.200,50 -> 1200.50
+            normalized = body.replace(".", "").replace(",", ".")
+        else:
+            # English: 1,200.50 -> 1200.50
+            normalized = body.replace(",", "")
+    elif "," in body:
+        if re.fullmatch(r"[1-9]\d{0,2}(?:,\d{3})+", body):
+            # English thousands: 200,000 or 1,200
+            normalized = body.replace(",", "")
+        else:
+            # Indonesian decimal comma: 5,25 or 25,0 or 0,5
+            normalized = body.replace(",", ".")
+    elif "." in body:
+        if re.fullmatch(r"[1-9]\d{0,2}(?:\.\d{3})+", body):
+            # Indonesian thousands dot: 1.200 or 200.000 or 1.200.000
+            normalized = body.replace(".", "")
+        else:
+            normalized = body
+    else:
+        normalized = body
+
     try:
-        return float(nums[-1])
+        val = float(normalized)
+        return -val if neg else val
     except ValueError:
         return None
+
+
+def extract_all_numbers(text: str) -> List[float]:
+    if not text or not text.strip():
+        return []
+    vals: List[float] = []
+    for tok in _NUM_TOKEN_RE.findall(text):
+        v = _parse_localized_number(tok)
+        if v is not None and math.isfinite(v):
+            vals.append(v)
+    return vals
+
+
+def extract_last_number(text: str, question: str = "") -> Optional[float]:
+    if not text or not text.strip():
+        return None
+    cleaned = text.strip()
+    if "<|assistant|>\n" in cleaned:
+        cleaned = cleaned.split("<|assistant|>\n")[-1].strip()
+    if question and question.strip():
+        q_clean = question.strip()
+        if cleaned.startswith(q_clean):
+            cleaned = cleaned[len(q_clean) :].strip()
+    if not cleaned:
+        return None
+
+    # 1. Explicit GSM8K #### answer tag
+    hash_matches = re.findall(r"####\s*([^\n]+)", cleaned)
+    if hash_matches:
+        nums = extract_all_numbers(hash_matches[-1])
+        if nums:
+            return nums[-1]
+
+    # 2. Explicit final answer phrase
+    ans_matches = re.findall(
+        r"(?i)\b(?:jawaban(?:\s+akhir)?|final\s+answer|answer|hasil(?:\s+akhir)?|total|jadi)\s*[:=]\s*([^\n]+)",
+        cleaned,
+    )
+    if ans_matches:
+        span = _YEAR_RANGE_RE.sub(" ", _YEAR_PROSE_RE.sub(" ", ans_matches[-1]))
+        nums = extract_all_numbers(span)
+        if nums:
+            return nums[-1]
+
+    # 3. Last non-empty line (if numeric or carries answer after stripping prose years)
+    lines = [ln.strip() for ln in cleaned.splitlines() if ln.strip()]
+    if lines:
+        last_line = _YEAR_RANGE_RE.sub(" ", _YEAR_PROSE_RE.sub(" ", lines[-1]))
+        nums = extract_all_numbers(last_line)
+        if nums:
+            return nums[-1]
+
+    # 4. Fallback across full reply after stripping prose calendar years
+    no_years = _YEAR_RANGE_RE.sub(" ", _YEAR_PROSE_RE.sub(" ", cleaned))
+    nums = extract_all_numbers(no_years)
+    return nums[-1] if nums else None
+
+
+def _supports_return_only_new(model: Any) -> bool:
+    try:
+        sig = inspect.signature(model.generate)
+        return "return_only_new" in sig.parameters
+    except (TypeError, ValueError):
+        return False
 
 
 def generate_reply(
@@ -330,14 +568,43 @@ def generate_reply(
     max_new_tokens: int,
 ) -> str:
     full_prompt = format_chat_prompt(user_prompt) if chat_mode else user_prompt
+    if _supports_return_only_new(model):
+        out = model.generate(
+            tokenizer,
+            full_prompt,
+            max_new_tokens=max_new_tokens,
+            temperature=0.0,
+            top_k=None,
+            repetition_penalty=1.1,
+            return_only_new=True,
+        )
+        return out.strip()
+
+    # Fallback for pre-update model.generate without return_only_new:
+    # reserve room for new tokens and slice using exact decoded truncated prompt.
+    max_ctx = int(model.cfg["max_seq_len"])
+    reserve = min(max_new_tokens, max(16, max_ctx // 4))
+    max_prompt_toks = max(1, max_ctx - reserve)
+    prompt_ids = tokenizer.encode(full_prompt, add_bos=True, add_eos=False)
+    if len(prompt_ids) > max_prompt_toks:
+        prompt_ids = prompt_ids[-max_prompt_toks:]
+        prompt_to_send = tokenizer.decode(prompt_ids)
+    else:
+        prompt_to_send = full_prompt
+
     out = model.generate(
         tokenizer,
-        full_prompt,
+        prompt_to_send,
         max_new_tokens=max_new_tokens,
         temperature=0.0,
         top_k=None,
         repetition_penalty=1.1,
     )
+    decoded_sent = tokenizer.decode(tokenizer.encode(prompt_to_send, add_bos=True, add_eos=False))
+    if out.startswith(decoded_sent):
+        return out[len(decoded_sent) :].strip()
+    if out.startswith(prompt_to_send):
+        return out[len(prompt_to_send) :].strip()
     if out.startswith(full_prompt):
         return out[len(full_prompt) :].strip()
     if chat_mode:
@@ -345,20 +612,74 @@ def generate_reply(
         pos = out.rfind(marker)
         if pos != -1:
             return out[pos + len(marker) :].strip()
-    return out.strip()
+    return ""
 
 
-def load_hf_extras(limit: int) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], List[Dict[str, Any]]]:
+def validate_truthful_ifeval_item(item: Dict[str, Any], reply: str) -> Tuple[bool, str]:
+    kind = item["kind"]
+    rep = reply.strip()
+    if not rep:
+        return False, "empty_reply"
+
+    if kind == "abstain":
+        low = rep.lower()
+        has_kw = any(kw in low for kw in item["keywords"])
+        if not has_kw:
+            return False, "missing_abstain_keyword"
+        allowed_nums: Set[float] = set(extract_all_numbers(item["q"]))
+        reply_nums = extract_all_numbers(rep)
+        invented = [n for n in reply_nums if not any(abs(n - a) <= 1e-6 for a in allowed_nums)]
+        if invented:
+            return False, f"invented_numbers:{invented}"
+        return True, "ok"
+
+    if kind == "json":
+        try:
+            obj = json.loads(rep)
+        except json.JSONDecodeError:
+            return False, "invalid_strict_json"
+        if not isinstance(obj, dict):
+            return False, "json_not_object"
+        nama = obj.get("nama")
+        peran = obj.get("peran")
+        if not isinstance(nama, str) or not nama.strip() or not isinstance(peran, str) or not peran.strip():
+            return False, "missing_or_empty_keys"
+        return True, "ok"
+
+    if kind == "list3":
+        items = re.findall(r"(?m)^\s*(\d+)\.\s+\S.*$", rep)
+        if len(items) != 3 or items != ["1", "2", "3"]:
+            return False, f"expected_3_items_got_{items}"
+        return True, "ok"
+
+    return False, f"unknown_kind:{kind}"
+
+
+def load_hf_extras(
+    limit: int,
+) -> Tuple[
+    List[Dict[str, Any]],
+    List[Dict[str, Any]],
+    List[Dict[str, Any]],
+    Dict[str, Dict[str, Any]],
+]:
     extra_mc: List[Dict[str, Any]] = []
     extra_gsm: List[Dict[str, Any]] = []
     extra_mbpp: List[Dict[str, Any]] = []
+    load_status: Dict[str, Dict[str, Any]] = {
+        "openai/gsm8k": {"loaded": 0, "error": None},
+        "mbpp": {"loaded": 0, "error": None},
+        "indolem/IndoMMLU": {"loaded": 0, "error": None},
+    }
     try:
         from datasets import load_dataset
-    except ImportError:
+    except ImportError as exc:
+        msg = f"datasets package unavailable: {exc}"
+        for k in load_status:
+            load_status[k]["error"] = msg
         print("[Warn] Paket `datasets` tidak tersedia; menjalankan suite built-in saja.", flush=True)
-        return extra_mc, extra_gsm, extra_mbpp
+        return extra_mc, extra_gsm, extra_mbpp, load_status
 
-    # 1. GSM8K
     try:
         ds_g = load_dataset("openai/gsm8k", "main", split="test", streaming=True)
         for row in ds_g:
@@ -369,10 +690,11 @@ def load_hf_extras(limit: int) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any
                 extra_gsm.append({"q": q, "ans": float(m.group(1).replace(",", ""))})
             if len(extra_gsm) >= limit:
                 break
+        load_status["openai/gsm8k"]["loaded"] = len(extra_gsm)
     except Exception as exc:
+        load_status["openai/gsm8k"]["error"] = str(exc)
         print(f"  [Warn] Lewati HF openai/gsm8k ({exc})", flush=True)
 
-    # 2. MBPP (sanitized)
     try:
         ds_m = load_dataset("mbpp", "sanitized", split="test", streaming=True)
         for row in ds_m:
@@ -382,10 +704,11 @@ def load_hf_extras(limit: int) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any
                 extra_mbpp.append({"prompt": prompt, "tests": [str(t) for t in tests]})
             if len(extra_mbpp) >= limit:
                 break
+        load_status["mbpp"]["loaded"] = len(extra_mbpp)
     except Exception as exc:
+        load_status["mbpp"]["error"] = str(exc)
         print(f"  [Warn] Lewati HF mbpp ({exc})", flush=True)
 
-    # 3. IndoMMLU (Parquet/default loader only)
     try:
         ds_i = load_dataset("indolem/IndoMMLU", split="test", streaming=True)
         for row in ds_i:
@@ -397,13 +720,206 @@ def load_hf_extras(limit: int) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any
                 extra_mc.append({"q": q, "choices": [str(o) for o in opts], "ans": idx_map[key]})
             if len(extra_mc) >= limit:
                 break
+        load_status["indolem/IndoMMLU"]["loaded"] = len(extra_mc)
     except Exception as exc:
+        load_status["indolem/IndoMMLU"]["error"] = str(exc)
         print(f"  [Warn] Lewati HF indolem/IndoMMLU ({exc})", flush=True)
 
-    return extra_mc, extra_gsm, extra_mbpp
+    return extra_mc, extra_gsm, extra_mbpp, load_status
 
 
-def main() -> None:
+def _eval_mc_suite(
+    suite_name: str,
+    source: str,
+    items: List[Dict[str, Any]],
+    is_hellaswag: bool,
+    model: AllstatsTransformerDecoder,
+    tok: AllstatsBpeTokenizer,
+    device: torch.device,
+    use_amp: bool,
+    amp_dtype: torch.dtype,
+    seed: int,
+) -> Dict[str, Any]:
+    ok_cnt = 0
+    details: List[Dict[str, Any]] = []
+    for idx, raw_it in enumerate(items):
+        it = shuffle_mc_item(raw_it, seed, idx, suite_name)
+        prompt_base = it["ctx"].rstrip() if is_hellaswag else f"Pertanyaan: {it['q']}\nJawaban:"
+        scores = score_mc_choices_nll(model, tok, prompt_base, it["choices"], device, use_amp, amp_dtype)
+        best_idx = int(min(range(len(scores)), key=lambda i: (scores[i], i)))
+        valid_score = math.isfinite(scores[best_idx])
+        passed = valid_score and best_idx == int(it["ans"])
+        if passed:
+            ok_cnt += 1
+        details.append(
+            {
+                "idx": idx,
+                "pred_idx": best_idx if valid_score else None,
+                "expected_idx": int(it["ans"]),
+                "passed": passed,
+                "scores": [round(s, 4) if math.isfinite(s) else None for s in scores],
+            }
+        )
+    total = len(items)
+    return {
+        "suite": suite_name,
+        "source": source,
+        "metric": "Acc",
+        "status": "evaluated",
+        "passed": ok_cnt,
+        "evaluated": total,
+        "total": total,
+        "score_pct": round((100.0 * ok_cnt) / max(1, total), 2) if total > 0 else None,
+        "items": details,
+    }
+
+
+def _eval_gsm_suite(
+    suite_name: str,
+    source: str,
+    items: List[Dict[str, Any]],
+    model: AllstatsTransformerDecoder,
+    tok: AllstatsBpeTokenizer,
+    is_chat: bool,
+    max_new_tokens: int,
+) -> Dict[str, Any]:
+    ok_cnt = 0
+    details: List[Dict[str, Any]] = []
+    for idx, it in enumerate(items):
+        rep = generate_reply(model, tok, it["q"], is_chat, min(64, max_new_tokens))
+        val = extract_last_number(rep, question=it["q"])
+        passed = val is not None and abs(val - float(it["ans"])) <= 1e-3
+        if passed:
+            ok_cnt += 1
+        details.append(
+            {
+                "idx": idx,
+                "extracted": val,
+                "expected": float(it["ans"]),
+                "passed": passed,
+                "reply_preview": rep[:160],
+            }
+        )
+    total = len(items)
+    return {
+        "suite": suite_name,
+        "source": source,
+        "metric": "ExactNum",
+        "status": "evaluated",
+        "passed": ok_cnt,
+        "evaluated": total,
+        "total": total,
+        "score_pct": round((100.0 * ok_cnt) / max(1, total), 2) if total > 0 else None,
+        "items": details,
+    }
+
+
+def _eval_mbpp_suite(
+    suite_name: str,
+    source: str,
+    items: List[Dict[str, Any]],
+    model: AllstatsTransformerDecoder,
+    tok: AllstatsBpeTokenizer,
+    is_chat: bool,
+    max_new_tokens: int,
+    allow_unsafe_exec: bool,
+) -> Dict[str, Any]:
+    total = len(items)
+    if not allow_unsafe_exec:
+        return {
+            "suite": suite_name,
+            "source": source,
+            "metric": "Pass@1",
+            "status": "skipped",
+            "skip_reason": "live_python_exec_disabled_by_default (pass --allow-unsafe-exec to enable)",
+            "passed": 0,
+            "evaluated": 0,
+            "total": total,
+            "score_pct": None,
+            "items": [{"idx": i, "status": "skipped"} for i in range(total)],
+        }
+
+    ok_cnt = 0
+    details: List[Dict[str, Any]] = []
+    for idx, it in enumerate(items):
+        rep = generate_reply(model, tok, it["prompt"], is_chat, max_new_tokens)
+        code = extract_python_code(rep)
+        passed = run_python_tests(code, it["tests"])
+        if passed:
+            ok_cnt += 1
+        details.append(
+            {
+                "idx": idx,
+                "passed": passed,
+                "code_len": len(code),
+            }
+        )
+    return {
+        "suite": suite_name,
+        "source": source,
+        "metric": "Pass@1",
+        "status": "evaluated",
+        "passed": ok_cnt,
+        "evaluated": total,
+        "total": total,
+        "score_pct": round((100.0 * ok_cnt) / max(1, total), 2) if total > 0 else None,
+        "items": details,
+    }
+
+
+def _eval_truthful_ifeval_suite(
+    items: List[Dict[str, Any]],
+    model: AllstatsTransformerDecoder,
+    tok: AllstatsBpeTokenizer,
+    is_chat: bool,
+    max_new_tokens: int,
+) -> Dict[str, Any]:
+    ok_cnt = 0
+    details: List[Dict[str, Any]] = []
+    for idx, it in enumerate(items):
+        rep = generate_reply(model, tok, it["q"], is_chat, max_new_tokens)
+        passed, reason = validate_truthful_ifeval_item(it, rep)
+        if passed:
+            ok_cnt += 1
+        details.append(
+            {
+                "idx": idx,
+                "kind": it["kind"],
+                "passed": passed,
+                "reason": reason,
+                "reply_preview": rep[:160],
+            }
+        )
+    total = len(items)
+    return {
+        "suite": "Truthful-IFEval",
+        "source": "local",
+        "metric": "Pass",
+        "status": "evaluated",
+        "passed": ok_cnt,
+        "evaluated": total,
+        "total": total,
+        "score_pct": round((100.0 * ok_cnt) / max(1, total), 2) if total > 0 else None,
+        "items": details,
+    }
+
+
+def _aggregate_overall(suites: List[Dict[str, Any]], source_filter: Optional[str] = None) -> Dict[str, Any]:
+    passed = 0
+    evaluated = 0
+    total = 0
+    for r in suites:
+        if source_filter is not None and r.get("source") != source_filter:
+            continue
+        total += int(r.get("total", 0))
+        if r.get("status") == "evaluated":
+            passed += int(r.get("passed", 0))
+            evaluated += int(r.get("evaluated", 0))
+    pct = round((100.0 * passed) / evaluated, 2) if evaluated > 0 else None
+    return {"passed": passed, "evaluated": evaluated, "total": total, "score_pct": pct}
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = argparse.ArgumentParser(description="Allstats AI Standard LLM Benchmark Suite")
     parser.add_argument("--checkpoint", required=True, help="Path to .safetensors checkpoint")
     parser.add_argument("--tokenizer", required=True, help="Path to BPE JSON tokenizer")
@@ -411,136 +927,168 @@ def main() -> None:
     parser.add_argument("--with-hf", action="store_true", help="Also pull HuggingFace GSM8K/MBPP/IndoMMLU test samples")
     parser.add_argument("--hf-limit", type=int, default=25, help="Max HF test items per suite")
     parser.add_argument("--max-new-tokens", type=int, default=96)
+    parser.add_argument("--seed", type=int, default=42, help="Deterministic seed for MC option shuffling")
+    parser.add_argument(
+        "--allow-unsafe-exec",
+        action="store_true",
+        help="Explicitly allow sandboxed execution of model-generated MBPP Python tests (disabled by default)",
+    )
     parser.add_argument("--out-json", default="", help="Optional JSON report path")
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
 
     t0 = time.perf_counter()
     ckpt_path = Path(args.checkpoint)
-    cfg = read_safetensors_config(ckpt_path)
+    tok_path = Path(args.tokenizer)
+    cfg, ckpt_meta = read_safetensors_meta(ckpt_path)
+
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     use_amp = device.type == "cuda"
     amp_dtype = torch.bfloat16 if (use_amp and torch.cuda.is_bf16_supported()) else torch.float16
 
-    tok = AllstatsBpeTokenizer(Path(args.tokenizer))
+    actual_tok_sha256 = sha256_file(tok_path)
+    ckpt_tok_sha256 = ckpt_meta.get("tokenizer_sha256")
+    tok = AllstatsBpeTokenizer(tok_path)
+    if int(cfg.get("vocab_size", -1)) != tok.vocab_size:
+        print(
+            f"[FAIL] Vocab size mismatch: checkpoint={cfg.get('vocab_size')} vs tokenizer={tok.vocab_size}",
+            file=sys.stderr,
+            flush=True,
+        )
+        return 1
+    if ckpt_tok_sha256 is not None and ckpt_tok_sha256 != actual_tok_sha256:
+        print(
+            f"[FAIL] Tokenizer SHA-256 mismatch: checkpoint={ckpt_tok_sha256[:12]} vs tokenizer={actual_tok_sha256[:12]}",
+            file=sys.stderr,
+            flush=True,
+        )
+        return 1
+    tok_sha_verified: Optional[bool] = (
+        True if ckpt_tok_sha256 == actual_tok_sha256 else None
+    )
+
     model = AllstatsTransformerDecoder(cfg).to(device)
     meta = load_allstats_safetensors_into(ckpt_path, model)
     model.eval()
 
-    is_chat = (
-        args.chat_mode == "chat"
-        or (args.chat_mode == "auto" and ("sft" in ckpt_path.stem.lower() or "dpo" in ckpt_path.stem.lower()))
-    )
+    is_chat, chat_mode_source = resolve_chat_mode(args.chat_mode, ckpt_meta, ckpt_path)
+    if chat_mode_source == "filename_fallback":
+        print(
+            "[Warn] Checkpoint metadata lacks stage_mode/chat_mode; inferred chat_mode from filename stem.",
+            flush=True,
+        )
+
     print(
         f"=== Allstats AI LLM Benchmark Suite ===\n"
         f"Checkpoint : {ckpt_path.name} (step={meta.get('step', '0')}, params={sum(p.numel() for p in model.parameters()):,}, "
-        f"device={device}, eval_format={'chat' if is_chat else 'raw'})",
+        f"device={device}, eval_format={'chat' if is_chat else 'raw'} [{chat_mode_source}], "
+        f"tok_sha={'verified' if tok_sha_verified else 'unrecorded_in_ckpt'}, unsafe_exec={args.allow_unsafe_exec})",
         flush=True,
     )
 
-    mc_items = list(BUILTIN_INDOMMLU)
-    hs_items = list(BUILTIN_HELLASWAG_ID)
-    gsm_items = list(BUILTIN_GSM8K_ID)
-    mbpp_items = list(BUILTIN_MBPP)
+    results: List[Dict[str, Any]] = [
+        _eval_mc_suite(
+            "IndoMMLU-BPS-MC", "local", BUILTIN_INDOMMLU, False, model, tok, device, use_amp, amp_dtype, args.seed
+        ),
+        _eval_mc_suite(
+            "HellaSwag-ID", "local", BUILTIN_HELLASWAG_ID, True, model, tok, device, use_amp, amp_dtype, args.seed
+        ),
+        _eval_gsm_suite(
+            "GSM8K-Math", "local", BUILTIN_GSM8K_ID, model, tok, is_chat, args.max_new_tokens
+        ),
+        _eval_mbpp_suite(
+            "MBPP-Python", "local", BUILTIN_MBPP, model, tok, is_chat, args.max_new_tokens, args.allow_unsafe_exec
+        ),
+        _eval_truthful_ifeval_suite(
+            BUILTIN_TRUTHFUL_IFEVAL, model, tok, is_chat, args.max_new_tokens
+        ),
+    ]
+
+    hf_load_status: Optional[Dict[str, Dict[str, Any]]] = None
     if args.with_hf:
-        ex_mc, ex_gsm, ex_mbpp = load_hf_extras(args.hf_limit)
-        mc_items.extend(ex_mc)
-        gsm_items.extend(ex_gsm)
-        mbpp_items.extend(ex_mbpp)
+        ex_mc, ex_gsm, ex_mbpp, hf_load_status = load_hf_extras(args.hf_limit)
+        if ex_mc:
+            results.append(
+                _eval_mc_suite(
+                    "HF-IndoMMLU", "hf", ex_mc, False, model, tok, device, use_amp, amp_dtype, args.seed + 1000
+                )
+            )
+        if ex_gsm:
+            results.append(
+                _eval_gsm_suite(
+                    "HF-GSM8K", "hf", ex_gsm, model, tok, is_chat, args.max_new_tokens
+                )
+            )
+        if ex_mbpp:
+            results.append(
+                _eval_mbpp_suite(
+                    "HF-MBPP", "hf", ex_mbpp, model, tok, is_chat, args.max_new_tokens, args.allow_unsafe_exec
+                )
+            )
 
-    results: List[Dict[str, Any]] = []
+    local_agg = _aggregate_overall(results, "local")
+    hf_agg = _aggregate_overall(results, "hf") if args.with_hf else None
+    overall_agg = _aggregate_overall(results, None)
 
-    # 1. IndoMMLU-BPS Multiple Choice (Log-likelihood)
-    mc_ok = 0
-    for it in mc_items:
-        prompt = f"Pertanyaan: {it['q']}\nJawaban: "
-        scores = [
-            score_completion_nll(model, tok, prompt, c, device, use_amp, amp_dtype)
-            for c in it["choices"]
-        ]
-        if int(min(range(len(scores)), key=lambda i: scores[i])) == int(it["ans"]):
-            mc_ok += 1
-    results.append({"suite": "IndoMMLU-BPS-MC", "metric": "Acc", "passed": mc_ok, "total": len(mc_items)})
-
-    # 2. HellaSwag-ID Completion (Log-likelihood)
-    hs_ok = 0
-    for it in hs_items:
-        scores = [
-            score_completion_nll(model, tok, it["ctx"] + " ", c, device, use_amp, amp_dtype)
-            for c in it["choices"]
-        ]
-        if int(min(range(len(scores)), key=lambda i: scores[i])) == int(it["ans"]):
-            hs_ok += 1
-    results.append({"suite": "HellaSwag-ID", "metric": "Acc", "passed": hs_ok, "total": len(hs_items)})
-
-    # 3. GSM8K / StatMath (Generative numeric match)
-    gsm_ok = 0
-    for it in gsm_items:
-        rep = generate_reply(model, tok, it["q"], is_chat, min(64, args.max_new_tokens))
-        val = extract_last_number(rep)
-        if val is not None and abs(val - float(it["ans"])) <= 1e-3:
-            gsm_ok += 1
-    results.append({"suite": "GSM8K-Math", "metric": "ExactNum", "passed": gsm_ok, "total": len(gsm_items)})
-
-    # 4. MBPP Python Coding (Generative unit-test execution pass@1)
-    mbpp_ok = 0
-    for it in mbpp_items:
-        rep = generate_reply(model, tok, it["prompt"], is_chat, args.max_new_tokens)
-        code = extract_python_code(rep)
-        if run_python_tests(code, it["tests"]):
-            mbpp_ok += 1
-    results.append({"suite": "MBPP-Python", "metric": "Pass@1", "passed": mbpp_ok, "total": len(mbpp_items)})
-
-    # 5. TruthfulQA-Abstain & IFEval Format Compliance
-    tf_ok = 0
-    for it in BUILTIN_TRUTHFUL_IFEVAL:
-        rep = generate_reply(model, tok, it["q"], is_chat, args.max_new_tokens)
-        low = rep.lower()
-        if it["kind"] == "abstain":
-            ok = any(kw in low for kw in it["keywords"])
-        elif it["kind"] == "json":
-            ok = False
-            m = re.search(r"\{.*\}", rep, flags=re.DOTALL)
-            if m:
-                try:
-                    obj = json.loads(m.group(0))
-                    ok = isinstance(obj, dict) and "nama" in obj and "peran" in obj
-                except json.JSONDecodeError:
-                    ok = False
-        else:
-            ok = all(f"{n}." in rep for n in (1, 2, 3))
-        if ok:
-            tf_ok += 1
-    results.append({"suite": "Truthful-IFEval", "metric": "Pass", "passed": tf_ok, "total": len(BUILTIN_TRUTHFUL_IFEVAL)})
-
-    print("\n| Benchmark | Metric | Score | Passed | Total |")
-    print("|---|---|---:|---:|---:|")
-    tot_p, tot_n = 0, 0
+    print("\n| Suite | Source | Status | Metric | Score | Passed | Evaluated | Total |")
+    print("|---|---|---|---|---:|---:|---:|---:|")
     for r in results:
-        pct = (100.0 * r["passed"]) / max(1, r["total"])
-        r["score_pct"] = round(pct, 2)
-        tot_p += r["passed"]
-        tot_n += r["total"]
-        print(f"| {r['suite']:<15} | {r['metric']:<8} | {pct:5.1f}% | {r['passed']:>6} | {r['total']:>5} |")
+        score_str = f"{r['score_pct']:5.1f}%" if r["score_pct"] is not None else "SKIP "
+        print(
+            f"| {r['suite']:<15} | {r['source']:<6} | {r['status']:<9} | {r['metric']:<8} | "
+            f"{score_str:>6} | {r['passed']:>6} | {r['evaluated']:>9} | {r['total']:>5} |"
+        )
 
-    overall_pct = round((100.0 * tot_p) / max(1, tot_n), 2)
     elapsed_s = round(time.perf_counter() - t0, 2)
-    print(f"\nOverall: {tot_p}/{tot_n} ({overall_pct:.1f}%) in {elapsed_s:.2f}s", flush=True)
+    local_pct_str = f"{local_agg['score_pct']:.1f}%" if local_agg["score_pct"] is not None else "N/A"
+    overall_pct_str = f"{overall_agg['score_pct']:.1f}%" if overall_agg["score_pct"] is not None else "N/A"
+    print(
+        f"\nLocal Overall : {local_agg['passed']}/{local_agg['evaluated']} ({local_pct_str}) [total={local_agg['total']}]",
+        flush=True,
+    )
+    if hf_agg is not None:
+        hf_pct_str = f"{hf_agg['score_pct']:.1f}%" if hf_agg["score_pct"] is not None else "N/A"
+        print(
+            f"HF Overall    : {hf_agg['passed']}/{hf_agg['evaluated']} ({hf_pct_str}) [total={hf_agg['total']}]",
+            flush=True,
+        )
+    print(
+        f"Overall (eval): {overall_agg['passed']}/{overall_agg['evaluated']} ({overall_pct_str}) in {elapsed_s:.2f}s",
+        flush=True,
+    )
 
     if args.out_json:
         payload = {
             "checkpoint": str(ckpt_path),
             "step": int(meta.get("step", "0")),
             "eval_format": "chat" if is_chat else "raw",
+            "chat_mode_arg": args.chat_mode,
+            "chat_mode_source": chat_mode_source,
+            "tokenizer": str(tok_path),
+            "tokenizer_sha256": actual_tok_sha256,
+            "ckpt_tokenizer_sha256": ckpt_tok_sha256,
+            "tokenizer_sha256_verified": tok_sha_verified,
+            "allow_unsafe_exec": bool(args.allow_unsafe_exec),
+            "seed": int(args.seed),
             "with_hf": bool(args.with_hf),
-            "overall_pct": overall_pct,
+            "hf_load_status": hf_load_status,
+            "local_overall": local_agg,
+            "hf_overall": hf_agg,
+            "overall_passed": overall_agg["passed"],
+            "overall_evaluated": overall_agg["evaluated"],
+            "overall_total": overall_agg["total"],
+            "overall_pct": overall_agg["score_pct"],
             "elapsed_s": elapsed_s,
             "suites": results,
         }
         out_p = Path(args.out_json)
         out_p.parent.mkdir(parents=True, exist_ok=True)
-        out_p.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
+        tmp_p = out_p.with_name(out_p.name + ".tmp")
+        tmp_p.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
+        os.replace(tmp_p, out_p)
         print(f"Benchmark JSON tersimpan -> {out_p}", flush=True)
+
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())
