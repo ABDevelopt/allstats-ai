@@ -4,10 +4,12 @@
 import argparse
 import hashlib
 import json
+import os
 import re
 import sqlite3
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Any
 
 DEFAULT_SRC = Path(r"D:\01_Kedinasan_BPS\website-bps\data\ontology")
 DEFAULT_OUT = Path("data/raw/bps_ontology")
@@ -51,6 +53,77 @@ def parse_alt_labels(raw: str) -> list[str]:
     return []
 
 
+def _get_table_columns(con: sqlite3.Connection, table_name: str) -> set[str]:
+    if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", table_name):
+        raise ValueError(f"Invalid table name: {table_name!r}")
+    rows = con.execute(f"PRAGMA table_info({table_name})").fetchall()
+    return {str(r[1]) for r in rows}
+
+
+def _atomic_write_jsonl(
+    path: Path, rows: list[dict[str, Any]], required_keys: tuple[str, ...]
+) -> str:
+    if not rows:
+        raise ValueError(f"Refusing to write empty JSONL to {path}")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = path.with_name(f"{path.name}.{os.getpid()}.tmp")
+    try:
+        with tmp_path.open("w", encoding="utf-8", newline="\n") as f:
+            for idx, row in enumerate(rows):
+                if not isinstance(row, dict):
+                    raise ValueError(f"Row {idx} is not a dict")
+                for key in required_keys:
+                    val = row.get(key)
+                    if val is None or (isinstance(val, str) and not val.strip()):
+                        raise ValueError(f"Row {idx} missing required key {key!r}")
+                f.write(json.dumps(row, ensure_ascii=False) + "\n")
+            f.flush()
+            os.fsync(f.fileno())
+        if tmp_path.stat().st_size == 0:
+            raise ValueError(f"Temp file {tmp_path} is empty")
+        with tmp_path.open("r", encoding="utf-8") as vf:
+            count = 0
+            for line in vf:
+                s = line.strip()
+                if not s:
+                    continue
+                obj = json.loads(s)
+                if not isinstance(obj, dict):
+                    raise ValueError("Validated JSONL line is not a JSON object")
+                count += 1
+            if count != len(rows):
+                raise ValueError(f"Validated line count mismatch: {count} != {len(rows)}")
+        os.replace(tmp_path, path)
+    except Exception:
+        if tmp_path.exists():
+            tmp_path.unlink(missing_ok=True)
+        raise
+    return sha256_file(path)
+
+
+def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
+    if not isinstance(payload, dict) or not payload:
+        raise ValueError(f"Refusing to write invalid JSON manifest to {path}")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = path.with_name(f"{path.name}.{os.getpid()}.tmp")
+    try:
+        raw_text = json.dumps(payload, indent=2, ensure_ascii=False)
+        with tmp_path.open("w", encoding="utf-8", newline="\n") as f:
+            f.write(raw_text)
+            f.flush()
+            os.fsync(f.fileno())
+        if tmp_path.stat().st_size == 0:
+            raise ValueError(f"Temp manifest {tmp_path} is empty")
+        parsed = json.loads(tmp_path.read_text(encoding="utf-8"))
+        if not isinstance(parsed, dict):
+            raise ValueError(f"Temp manifest {tmp_path} is not a JSON object")
+        os.replace(tmp_path, path)
+    except Exception:
+        if tmp_path.exists():
+            tmp_path.unlink(missing_ok=True)
+        raise
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Acquire local BPS ontology into data/raw/bps_ontology")
     parser.add_argument("--src", type=Path, default=DEFAULT_SRC)
@@ -63,6 +136,8 @@ def main() -> None:
         raise FileNotFoundError(f"Missing ontology files in {args.src}")
 
     upstream_manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    if not isinstance(upstream_manifest, dict):
+        raise ValueError(f"Invalid upstream manifest format in {manifest_path}")
     actual_db_sha = sha256_file(db_path)
     expected_db_sha = upstream_manifest.get("runtimeSqliteSha256", "")
     if expected_db_sha and actual_db_sha != expected_db_sha:
@@ -77,29 +152,63 @@ def main() -> None:
     con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
     con.row_factory = sqlite3.Row
 
-    total_records = 0
+    records: list[dict[str, Any]] = []
     total_chars = 0
     concept_count = 0
     class_count = 0
 
-    with records_path.open("w", encoding="utf-8", newline="\n") as out_f:
+    try:
+        concept_cols = _get_table_columns(con, "concepts")
+        required_concept_cols = {"id", "scheme", "code", "pref_label", "definition", "unit", "measure"}
+        missing_c = sorted(required_concept_cols - concept_cols)
+        if missing_c:
+            raise ValueError(f"Table 'concepts' missing required columns: {missing_c}")
+
+        class_cols = _get_table_columns(con, "classification_items")
+        required_class_cols = {"id", "scheme", "code", "level", "parent_code", "label", "description"}
+        missing_k = sorted(required_class_cols - class_cols)
+        if missing_k:
+            raise ValueError(f"Table 'classification_items' missing required columns: {missing_k}")
+
+        pop_col: str | None = None
+        for candidate in ("population", "target_population", "statistical_population"):
+            if candidate in concept_cols:
+                pop_col = candidate
+                break
+
+        select_cols = [
+            "id",
+            "scheme",
+            "entity_kind" if "entity_kind" in concept_cols else "NULL AS entity_kind",
+            "code",
+            "pref_label",
+            "alt_labels_json" if "alt_labels_json" in concept_cols else "NULL AS alt_labels_json",
+            "definition",
+            "disambiguation" if "disambiguation" in concept_cols else "NULL AS disambiguation",
+            "unit",
+            "measure",
+            "formula" if "formula" in concept_cols else "NULL AS formula",
+            "subject_csa" if "subject_csa" in concept_cols else "NULL AS subject_csa",
+            "source_survey" if "source_survey" in concept_cols else "NULL AS source_survey",
+            "updated_at" if "updated_at" in concept_cols else "NULL AS updated_at",
+            f"{pop_col} AS population" if pop_col else "NULL AS population",
+        ]
+
         for row in con.execute(
-            """
-            SELECT id, scheme, entity_kind, code, pref_label, alt_labels_json,
-                   definition, disambiguation, unit, measure, formula,
-                   subject_csa, source_survey, updated_at
-            FROM concepts
-            ORDER BY id
-            """
+            f"SELECT {', '.join(select_cols)} FROM concepts ORDER BY id"
         ):
             scheme = clean_str(row["scheme"]).lower()
             code = clean_str(row["code"]) or None
             pref_label = clean_str(row["pref_label"])
+            if not scheme or not pref_label:
+                raise ValueError(f"Invalid concept row id={row['id']}: missing scheme or pref_label")
             alt_labels = parse_alt_labels(row["alt_labels_json"])
             definition = clean_str(row["definition"])
             disambiguation = clean_str(row["disambiguation"])
             unit = clean_str(row["unit"]) or None
             measure = clean_str(row["measure"]) or None
+            # Never populate `population` from `measure`; only use explicit population field when known
+            population = clean_str(row["population"]) or None
             formula = clean_str(row["formula"])
             subject_csa = clean_str(row["subject_csa"])
             source_survey = clean_str(row["source_survey"])
@@ -133,15 +242,15 @@ def main() -> None:
                 "region_name": None,
                 "reference_period": None,
                 "unit": unit,
-                "population": measure,
+                "measure": measure,
+                "population": population,
                 "source": source_label,
                 "source_url": None,
                 "license_status": "bps_public_metadata",
                 "scheme": scheme,
                 "code": code,
             }
-            out_f.write(json.dumps(record, ensure_ascii=False) + "\n")
-            total_records += 1
+            records.append(record)
             concept_count += 1
             total_chars += len(text)
 
@@ -158,6 +267,8 @@ def main() -> None:
             parent_code = clean_str(row["parent_code"])
             label = clean_str(row["label"])
             desc = clean_str(row["description"])
+            if not scheme or not label:
+                raise ValueError(f"Invalid classification_items row id={row['id']}: missing scheme or label")
 
             scheme_title = SCHEME_TITLES.get(scheme, f"Klasifikasi {scheme.upper()}")
             root_group = code[:2] if len(code) >= 2 else (parent_code or code)
@@ -178,6 +289,7 @@ def main() -> None:
                 "region_name": None,
                 "reference_period": None,
                 "unit": None,
+                "measure": None,
                 "population": None,
                 "source": f"BPS {scheme.upper()}",
                 "source_url": None,
@@ -185,14 +297,20 @@ def main() -> None:
                 "scheme": scheme,
                 "code": code or None,
             }
-            out_f.write(json.dumps(record, ensure_ascii=False) + "\n")
-            total_records += 1
+            records.append(record)
             class_count += 1
             total_chars += len(text)
+    finally:
+        con.close()
 
-    con.close()
+    if not records:
+        raise ValueError(f"Ontology query returned 0 records from {db_path}; existing output untouched")
 
-    records_sha = sha256_file(records_path)
+    records_sha = _atomic_write_jsonl(
+        records_path,
+        records,
+        required_keys=("document_id", "family_id", "text", "source", "scheme"),
+    )
     source_manifest = {
         "source_id": "bps_ontology",
         "source_name": "BPS Statistical Ontology (local sqlite)",
@@ -200,16 +318,19 @@ def main() -> None:
         "download_date": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "version": str(upstream_manifest.get("version", "2.0.0")),
         "sha256": records_sha,
+        "checksums": {"records.jsonl": records_sha},
         "upstream_sha256": actual_db_sha,
         "license_status": "bps_public_metadata",
         "source_url": None,
         "processing_status": "acquired",
-        "record_count": total_records,
+        "record_count": len(records),
+        "concept_count": concept_count,
+        "classification_item_count": class_count,
     }
-    out_manifest_path.write_text(json.dumps(source_manifest, indent=2), encoding="utf-8")
+    _atomic_write_json(out_manifest_path, source_manifest)
 
     print(
-        f"Acquired bps_ontology: records={total_records} "
+        f"Acquired bps_ontology: records={len(records)} "
         f"(concepts={concept_count}, classification_items={class_count}), "
         f"chars={total_chars}, sha256={records_sha[:16]}..."
     )
