@@ -987,7 +987,7 @@ def _norm_ws(text: object) -> str:
 def _record_leakage_keys(
     rec: Dict[str, Any], kind: str
 ) -> Tuple[str, str, Optional[str], Optional[str]]:
-    if kind == "dpo":
+    if kind.strip().lower() == "dpo":
         p_msgs = rec.get("prompt_messages")
         if isinstance(p_msgs, list) and p_msgs:
             p_txt = "\n".join(
