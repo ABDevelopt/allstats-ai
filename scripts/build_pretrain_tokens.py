@@ -78,6 +78,25 @@ _BOILERPLATE_MARKERS = (
     "javascript is required",
     "enable javascript",
 )
+_RE_NIK_16 = re.compile(r"(?<!\d)\d{16}(?!\d)")
+_RE_PHONE_ID = re.compile(r"(?<!\d)(?:\+62|62|0)8[1-9]\d{7,10}(?!\d)")
+_RE_EMAIL = re.compile(r"\b[\w.+-]+@[\w-]+\.[\w.-]+\b")
+
+
+def _redact_non_bps_email(match: re.Match[str]) -> str:
+    addr = match.group(0)
+    return addr if addr.lower().endswith("bps.go.id") else "[REDACTED_EMAIL]"
+
+
+def _sanitize_text_pii(text: str) -> str:
+    """Scrubs 16-digit IDs, Indonesian mobile numbers, and non-BPS emails before tokenization."""
+    if not text:
+        return text
+    text = _RE_NIK_16.sub("[REDACTED_16DIGIT]", text)
+    text = _RE_PHONE_ID.sub("[REDACTED_PHONE]", text)
+    if "@" in text:
+        text = _RE_EMAIL.sub(_redact_non_bps_email, text)
+    return text
 
 
 def sha256_file(path: Path) -> str:
@@ -177,14 +196,14 @@ def is_clean_code_text(text: str, min_chars: int = 80) -> bool:
 
 def _extract_row_text(row: Dict[str, Any], text_kind: str) -> str:
     if text_kind == "code":
-        return str(row.get("content") or row.get("text") or "").rstrip()
-    if text_kind == "reasoning":
+        raw = str(row.get("content") or row.get("text") or "").rstrip()
+    elif text_kind == "reasoning":
         q = str(row.get("query") or row.get("question") or "").strip()
         a = str(row.get("response") or row.get("answer") or "").strip()
-        if q and a:
-            return f"Pertanyaan / Soal:\n{q}\n\nLangkah penyelesaian:\n{a}"
-        return str(row.get("text") or "").strip()
-    return str(row.get("text") or "").strip()
+        raw = f"Pertanyaan / Soal:\n{q}\n\nLangkah penyelesaian:\n{a}" if (q and a) else str(row.get("text") or "").strip()
+    else:
+        raw = str(row.get("text") or "").strip()
+    return _sanitize_text_pii(raw)
 
 
 def _chunk_text(txt: str, max_chars_per_doc: int, kind: str, min_len: Optional[int] = None) -> List[str]:
@@ -477,9 +496,9 @@ def _iter_hf_source_chunks(
                     c0_first = 0
                     continue
 
-                # Assign document split BEFORE chunking so all chunks stay in the same split.
+                # Assign document split BEFORE chunking so all chunks stay in the same split across all HF kinds.
                 bucket = int.from_bytes(txt_dig[:4], "big") % 10000
-                doc_split = "validation" if (kind == "text" and bucket < int(round(val_holdout_frac * 10000))) else "train"
+                doc_split = "validation" if bucket < int(round(val_holdout_frac * 10000)) else "train"
                 if doc_split != target_split:
                     c0_first = 0
                     continue
@@ -568,7 +587,7 @@ def _collect_local_train_seen(paths: List[Optional[Path]]) -> set[bytes]:
                     continue
                 if _norm_split(rec.get("split")) == "validation":
                     continue
-                txt = str(rec.get("text") or "").strip()
+                txt = _sanitize_text_pii(str(rec.get("text") or "").strip())
                 if len(txt) >= 30:
                     out.add(_doc_text_digest(txt))
                 did = str(rec.get("document_id") or "").strip()
@@ -726,6 +745,7 @@ def build_streaming_tokens(args: argparse.Namespace) -> None:
     if loaded_val is not None:
         val_state = loaded_val
         val_state["target_tokens"] = int(args.val_tokens)
+        val_state.setdefault("streams", {}).setdefault("hf_val_code", _default_stream_state())
     else:
         val_state = {
             **expected_cfg,
@@ -735,6 +755,7 @@ def build_streaming_tokens(args: argparse.Namespace) -> None:
             "streams": {
                 "bps_val": _default_stream_state(),
                 "offline_val": _default_stream_state(),
+                "hf_val_code": _default_stream_state(),
                 "hf_val": _default_stream_state(),
             },
             "val_insufficient": False,
@@ -748,7 +769,13 @@ def build_streaming_tokens(args: argparse.Namespace) -> None:
     val_seen = SeenDigestStore(val_seen_path)
     val_seen.load_or_truncate(int(val_state.get("seen_hashes_count", 0)))
 
-    if train_state.get("train_completed") and (val_state.get("val_completed") or val_state.get("val_insufficient")):
+    train_target_met = bool(train_state.get("train_completed")) and int(train_state.get("tokens_written", 0)) >= int(args.target_tokens)
+    val_target_met = (
+        int(args.val_tokens) <= 0
+        or (bool(val_state.get("val_completed")) and int(val_state.get("tokens_written", 0)) >= int(args.val_tokens))
+        or (bool(val_state.get("val_insufficient")) and bool(args.no_hf))
+    )
+    if train_target_met and val_target_met:
         print(
             f"[Token Builder] Target tercapai! train={int(train_state['tokens_written']):,}/{int(args.target_tokens):,} tok | "
             f"val={int(val_state['tokens_written']):,}/{int(args.val_tokens):,} tok | "
@@ -830,12 +857,19 @@ def build_streaming_tokens(args: argparse.Namespace) -> None:
 
     try:
         with train_bin.open("ab") as tf, val_bin.open("ab") as vf:
-            # Phase 1: Validation stream (NEVER wraps, NEVER copies train docs, each unique val doc used <= 1 time).
-            if not val_state.get("val_completed") and not val_state.get("val_insufficient") and int(args.val_tokens) > 0:
-                val_sources: List[Tuple[str, Iterator[Tuple[int, int, int, int, str, List[bytes]]]]] = []
-                if bps_val_path is not None:
+            # Phase 1: Validation stream (NEVER wraps, NEVER copies train docs, mixes BPS + HF holdouts up to --val-tokens).
+            need_val_build = int(args.val_tokens) > 0 and int(val_state["tokens_written"]) < int(args.val_tokens) and not (bool(val_state.get("val_insufficient")) and bool(args.no_hf))
+            if need_val_build:
+                val_sources: List[Tuple[str, Iterator[Tuple[int, int, int, int, str, List[bytes]]], int]] = []
+                # Cap BPS share in HF validation so repetitive BPS headers don't dominate val_tokens or 16-gram overlap.
+                bps_val_cap = (
+                    int(args.val_tokens)
+                    if args.no_hf
+                    else (max(1, int(round(int(args.val_tokens) * max(float(args.bps_ratio), 0.10)))) if float(args.bps_ratio) > 0.0 else 0)
+                )
+                if bps_val_path is not None and bps_val_cap > 0:
                     vs_bps = val_state["streams"]["bps_val"]
-                    if not vs_bps.get("exhausted"):
+                    if not vs_bps.get("exhausted") and int(vs_bps["tokens_written"]) < bps_val_cap:
                         val_sources.append((
                             "bps_val",
                             _iter_local_jsonl_chunks(
@@ -844,6 +878,7 @@ def build_streaming_tokens(args: argparse.Namespace) -> None:
                                 allow_wrap=False, has_independent_val=True, allow_auto_split=False,
                                 other_split_seen=known_train_digests, global_seen=val_seen,
                             ),
+                            bps_val_cap,
                         ))
                 if args.no_hf and off_main is not None and allow_off_auto_split:
                     vs_off = val_state["streams"]["offline_val"]
@@ -856,8 +891,22 @@ def build_streaming_tokens(args: argparse.Namespace) -> None:
                                 allow_wrap=False, has_independent_val=False, allow_auto_split=True,
                                 other_split_seen=known_train_digests, global_seen=val_seen,
                             ),
+                            int(args.val_tokens),
                         ))
-                if not args.no_hf and not val_sources:
+                if not args.no_hf:
+                    if float(args.code_ratio) > 0.0:
+                        vs_code = val_state["streams"]["hf_val_code"]
+                        code_val_cap = min(300_000, max(1, int(round(int(args.val_tokens) * float(args.code_ratio)))))
+                        if not vs_code.get("exhausted") and int(vs_code["tokens_written"]) < code_val_cap:
+                            val_sources.append((
+                                "hf_val_code",
+                                _iter_hf_source_chunks(
+                                    CODE_HF_SOURCES, "code", args.max_chars_per_doc,
+                                    int(vs_code["source_index"]), int(vs_code["doc_offset"]), int(vs_code["chunk_index"]),
+                                    global_seen=val_seen, other_split_seen=known_train_digests, target_split="validation",
+                                ),
+                                code_val_cap,
+                            ))
                     vs_hf = val_state["streams"]["hf_val"]
                     if not vs_hf.get("exhausted"):
                         id_srcs = DEFAULT_HF_SOURCES[:1] if args.preset == "midtrain" else DEFAULT_HF_SOURCES
@@ -868,11 +917,13 @@ def build_streaming_tokens(args: argparse.Namespace) -> None:
                                 int(vs_hf["source_index"]), int(vs_hf["doc_offset"]), int(vs_hf["chunk_index"]),
                                 global_seen=val_seen, other_split_seen=known_train_digests, target_split="validation",
                             ),
+                            int(args.val_tokens),
                         ))
 
-                for vkey, v_iter in val_sources:
+                t_val_last_log = t_start
+                for vkey, v_iter, v_cap in val_sources:
                     vs = val_state["streams"][vkey]
-                    while int(val_state["tokens_written"]) + len(val_buf) < int(args.val_tokens):
+                    while (int(val_state["tokens_written"]) + len(val_buf)) < int(args.val_tokens) and int(vs["tokens_written"]) < v_cap:
                         batch_items: List[Tuple[int, int, int, int, str, List[bytes]]] = []
                         try:
                             for _ in range(args.batch_docs):
@@ -883,7 +934,7 @@ def build_streaming_tokens(args: argparse.Namespace) -> None:
                             break
                         encoded = _batched_encode([it[4] for it in batch_items], tokenizer, pool_ctx)
                         for (s_i, wr, d_off, c_i, _, new_digs), seq in zip(batch_items, encoded):
-                            if int(val_state["tokens_written"]) + len(val_buf) >= int(args.val_tokens):
+                            if (int(val_state["tokens_written"]) + len(val_buf)) >= int(args.val_tokens) or int(vs["tokens_written"]) >= v_cap:
                                 vs["exhausted"] = False
                                 break
                             val_buf.extend(seq)
@@ -897,11 +948,22 @@ def build_streaming_tokens(args: argparse.Namespace) -> None:
                             vs["tokens_written"] = int(vs["tokens_written"]) + len(seq)
                         if len(val_buf) >= 65536:
                             flush_all(tf, vf, force_state=True)
+                        now_v = time.perf_counter()
+                        cur_v_now = int(val_state["tokens_written"]) + len(val_buf)
+                        if (now_v - t_val_last_log) >= 15.0 or cur_v_now >= int(args.val_tokens):
+                            pct_v = min(100.0, 100.0 * cur_v_now / max(1, int(args.val_tokens)))
+                            print(
+                                f"  [Val Build] {fmt_bar(cur_v_now, int(args.val_tokens))} {pct_v:5.1f}% "
+                                f"({cur_v_now:,}/{int(args.val_tokens):,}) | src={vkey}",
+                                flush=True,
+                            )
+                            t_val_last_log = now_v
                     if int(val_state["tokens_written"]) + len(val_buf) >= int(args.val_tokens):
                         break
 
                 cur_val = int(val_state["tokens_written"]) + len(val_buf)
                 if cur_val >= int(args.val_tokens):
+                    val_state["val_insufficient"] = False
                     val_state["val_completed"] = True
                     val_state["completed"] = True
                 else:
