@@ -263,13 +263,29 @@ fn main() {
             std::process::exit(1);
         });
         let chosen_bpe = bpe_override.clone().unwrap_or_else(|| {
-            if Path::new("checkpoints/bpe_v0.3_code.json").exists() {
-                "checkpoints/bpe_v0.3_code.json".to_string()
-            } else if Path::new("checkpoints/bpe_v0.2.json").exists() {
-                "checkpoints/bpe_v0.2.json".to_string()
-            } else {
-                "checkpoints/bpe_v0.1.json".to_string()
-            }
+            let candidates = [
+                "checkpoints/bpe_v0.3_48k.json",
+                "checkpoints/bpe_v0.3_code.json",
+                "checkpoints/bpe_v0.2.json",
+                "checkpoints/bpe_v0.1.json",
+            ];
+            candidates
+                .iter()
+                .find(|p| {
+                    Path::new(p).exists()
+                        && BpeTokenizer::load_from_file(p)
+                            .map(|t| t.vocab_size() == qdec.config.vocab_size)
+                            .unwrap_or(false)
+                })
+                .copied()
+                .unwrap_or_else(|| {
+                    candidates
+                        .iter()
+                        .find(|p| Path::new(p).exists())
+                        .copied()
+                        .unwrap_or("checkpoints/bpe_v0.1.json")
+                })
+                .to_string()
         });
         let tok = BpeTokenizer::load_from_file(&chosen_bpe).unwrap_or_else(|e| {
             eprintln!("Error memuat tokenizer BPE '{chosen_bpe}': {e}");

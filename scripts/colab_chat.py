@@ -73,7 +73,9 @@ def discover_checkpoint_and_tokenizer(
         REPO_ROOT / "checkpoints/gpu_bridge_micro.safetensors",
     ]
     tok_candidates = [
+        drive_out / "bpe_v0.3_48k.json",
         drive_out / "bpe_v0.3_code.json",
+        REPO_ROOT / "checkpoints/bpe_v0.3_48k.json",
         REPO_ROOT / "checkpoints/bpe_v0.3_code.json",
         REPO_ROOT / "checkpoints/bpe_v0.2.json",
         REPO_ROOT / "checkpoints/bpe_v0.1.json",
