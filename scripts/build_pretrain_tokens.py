@@ -440,6 +440,93 @@ def _iter_local_jsonl_chunks(
         chunk_start = 0
 
 
+def _open_hf_dataset_pruned(load_dataset_fn: Any, repo: str, name: Optional[str], split: str, kind: str) -> Any:
+    """Opens HF streaming dataset, pruning unused metadata columns when schema matches."""
+    col_map = {"text": ["text"], "edu": ["text"], "code": ["content"], "reasoning": ["query", "response"]}
+    kwargs: Dict[str, Any] = {"split": split, "streaming": True}
+    cols = col_map.get(kind)
+    if cols:
+        try:
+            return load_dataset_fn(repo, name, columns=cols, **kwargs) if name else load_dataset_fn(repo, columns=cols, **kwargs)
+        except Exception:
+            pass
+    return load_dataset_fn(repo, name, **kwargs) if name else load_dataset_fn(repo, **kwargs)
+
+
+def _seek_hf_parquet_dataset(
+    ds: Any,
+    s_idx: int,
+    skip_n: int,
+    shard_rows_cache: Optional[Dict[str, int]],
+) -> Tuple[Any, bool]:
+    """Jumps directly to target Parquet shard + row group using footer metadata instead of downloading skipped GBs."""
+    if skip_n <= 0:
+        return ds, True
+    if skip_n < 2000:
+        return (ds.skip(skip_n) if hasattr(ds, "skip") else ds), False
+    ex = getattr(ds, "_ex_iterable", None)
+    while ex is not None and hasattr(ex, "ex_iterable"):
+        ex = ex.ex_iterable
+    kw = getattr(ex, "kwargs", None)
+    if not isinstance(kw, dict) or not kw.get("files") or "row_groups_list" not in kw:
+        return (ds.skip(skip_n) if hasattr(ds, "skip") else ds), False
+    files = list(kw["files"])
+    rgl = list(kw["row_groups_list"])
+    if len(files) != len(rgl) or not all(isinstance(f, str) and f.endswith(".parquet") for f in files):
+        return (ds.skip(skip_n) if hasattr(ds, "skip") else ds), False
+
+    import pyarrow.parquet as pq
+
+    hf_fs = None
+    rem = skip_n
+    t0 = time.perf_counter()
+    for fidx, f_url in enumerate(files):
+        ck = f"{s_idx}:{fidx}"
+        cached_rows = int(shard_rows_cache[ck]) if (shard_rows_cache is not None and ck in shard_rows_cache) else None
+        if cached_rows is not None and rem >= cached_rows:
+            rem -= cached_rows
+            continue
+        if f_url.startswith("hf://"):
+            if hf_fs is None:
+                from huggingface_hub import HfFileSystem
+                hf_fs = HfFileSystem()
+            fp_cm = hf_fs.open(f_url[5:], "rb")
+        else:
+            fp_cm = open(f_url, "rb")
+        with fp_cm as fp:
+            pf = pq.ParquetFile(fp)
+            nrows = int(pf.metadata.num_rows)
+            if shard_rows_cache is not None:
+                shard_rows_cache[ck] = nrows
+            if rem >= nrows:
+                rem -= nrows
+                continue
+            cum = 0
+            rg_start = 0
+            for rg in range(pf.num_row_groups):
+                rgn = int(pf.metadata.row_group(rg).num_rows)
+                if cum + rgn > rem:
+                    rg_start = rg
+                    break
+                cum += rgn
+            in_rg = rem - cum
+            kw["files"] = files[fidx:]
+            orig_rgl = rgl[fidx]
+            rg_subset = list(range(rg_start, pf.num_row_groups)) if orig_rgl is None else [r for r in orig_rgl if r >= rg_start]
+            kw["row_groups_list"] = [rg_subset] + rgl[fidx + 1 :]
+            if in_rg > 0 and hasattr(ds, "skip"):
+                ds = ds.skip(in_rg)
+            print(
+                f"  [Fast Seek] shard={fidx}/{len(files)} rg={rg_start}/{pf.num_row_groups} "
+                f"in_rg={in_rg:,} (lewati {skip_n:,} rows dalam {time.perf_counter() - t0:.2f}s)",
+                flush=True,
+            )
+            return ds, True
+    kw["files"] = []
+    kw["row_groups_list"] = []
+    return ds, True
+
+
 def _iter_hf_source_chunks(
     sources: List[Tuple[str, Optional[str], str]],
     kind: str,
@@ -451,6 +538,7 @@ def _iter_hf_source_chunks(
     other_split_seen: set[bytes],
     target_split: str = "train",
     val_holdout_frac: float = 0.04,
+    shard_rows_cache: Optional[Dict[str, int]] = None,
 ) -> Iterator[Tuple[int, int, int, int, str, List[bytes]]]:
     """Streams chunks from HF datasets lazily; only imported when --no-hf is False."""
     from datasets import load_dataset
@@ -464,11 +552,18 @@ def _iter_hf_source_chunks(
             flush=True,
         )
         try:
-            kwargs: Dict[str, Any] = {"split": split, "streaming": True}
-            ds = load_dataset(repo, name, **kwargs) if name else load_dataset(repo, **kwargs)
-            if skip_n > 0 and hasattr(ds, "skip"):
-                ds = ds.skip(skip_n)
-                doc_idx = skip_n - 1
+            t_conn = time.perf_counter()
+            ds = _open_hf_dataset_pruned(load_dataset, repo, name, split, kind)
+            n_sh = getattr(ds, "num_shards", "?")
+            print(f"  [Token Builder] Metadata {repo} siap dalam {time.perf_counter() - t_conn:.1f}s (shards={n_sh}).", flush=True)
+            if skip_n > 0:
+                try:
+                    ds, _ = _seek_hf_parquet_dataset(ds, s_idx, skip_n, shard_rows_cache)
+                except Exception as seek_exc:
+                    print(f"  [Warn] Fast Parquet seek gagal ({seek_exc}), fallback ds.skip({skip_n:,})...", flush=True)
+                    if hasattr(ds, "skip"):
+                        ds = ds.skip(skip_n)
+                doc_idx = skip_n - 1 if hasattr(ds, "skip") else -1
             else:
                 doc_idx = -1
             first_row_logged = False
@@ -553,6 +648,15 @@ def _validate_resume_config(
             with bin_path.open("r+b") as f:
                 f.truncate(min(actual_bytes, expected_bytes))
             loaded["tokens_written"] = bin_path.stat().st_size // item_bytes
+    cur_written = int(loaded.get("tokens_written", 0))
+    streams = loaded.get("streams") or {}
+    if isinstance(streams, dict) and streams:
+        stream_sum = sum(int(st.get("tokens_written", 0)) for st in streams.values() if isinstance(st, dict))
+        if abs(stream_sum - cur_written) > max(1_000_000, int(0.05 * max(1, cur_written))):
+            raise ValueError(
+                f"Corrupt resume state in {label} ({state_path}): sum(streams.tokens_written)={stream_sum:,} "
+                f"diverges from actual tokens_written={cur_written:,}. Use a clean --out-dir."
+            )
     return loaded
 
 
@@ -904,6 +1008,7 @@ def build_streaming_tokens(args: argparse.Namespace) -> None:
                                     CODE_HF_SOURCES, "code", args.max_chars_per_doc,
                                     int(vs_code["source_index"]), int(vs_code["doc_offset"]), int(vs_code["chunk_index"]),
                                     global_seen=val_seen, other_split_seen=known_train_digests, target_split="validation",
+                                    shard_rows_cache=vs_code.setdefault("shard_rows", {}),
                                 ),
                                 code_val_cap,
                             ))
@@ -916,6 +1021,7 @@ def build_streaming_tokens(args: argparse.Namespace) -> None:
                                 id_srcs, "text", args.max_chars_per_doc,
                                 int(vs_hf["source_index"]), int(vs_hf["doc_offset"]), int(vs_hf["chunk_index"]),
                                 global_seen=val_seen, other_split_seen=known_train_digests, target_split="validation",
+                                shard_rows_cache=vs_hf.setdefault("shard_rows", {}),
                             ),
                             int(args.val_tokens),
                         ))
@@ -1021,6 +1127,7 @@ def build_streaming_tokens(args: argparse.Namespace) -> None:
                 return _iter_hf_source_chunks(
                     srcs, knd, args.max_chars_per_doc, s_idx, d_off, c_idx,
                     global_seen=train_seen, other_split_seen=val_seen.digests, target_split="train",
+                    shard_rows_cache=st.setdefault("shard_rows", {}),
                 )
 
             active_streams: Dict[str, Dict[str, Any]] = {}
