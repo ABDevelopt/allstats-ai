@@ -20,6 +20,7 @@ from collections import deque
 from concurrent.futures import ProcessPoolExecutor
 import hashlib
 import json
+import multiprocessing
 import os
 from pathlib import Path
 import random
@@ -451,7 +452,11 @@ def _iter_hf_source_chunks(
                 doc_idx = skip_n - 1
             else:
                 doc_idx = -1
+            first_row_logged = False
             for row in ds:
+                if not first_row_logged:
+                    print(f"  [Token Builder] Stream {kind} {repo} terhubung (row pertama diterima).", flush=True)
+                    first_row_logged = True
                 doc_idx += 1
                 if doc_idx < skip_n:
                     continue
@@ -772,7 +777,12 @@ def build_streaming_tokens(args: argparse.Namespace) -> None:
 
     workers = max(1, int(args.workers))
     pool_ctx: Optional[ProcessPoolExecutor] = (
-        ProcessPoolExecutor(max_workers=workers, initializer=_init_worker, initargs=(str(bpe_path),))
+        ProcessPoolExecutor(
+            max_workers=workers,
+            mp_context=multiprocessing.get_context("spawn"),
+            initializer=_init_worker,
+            initargs=(str(bpe_path),),
+        )
         if workers > 1
         else None
     )
@@ -991,6 +1001,9 @@ def build_streaming_tokens(args: argparse.Namespace) -> None:
                 return bool(scfg["queue"])
 
             stopped_by_pass_cap = False
+            t_last_log = t_start
+            log_step = max(250_000, min(int(args.save_every_tokens), 1_000_000))
+            next_log_at = start_train_tokens + min(log_step, max(1, int(args.target_tokens) // 10))
             while (int(train_state["tokens_written"]) + len(train_buf)) < int(args.target_tokens):
                 if args.max_pass_tokens > 0 and pass_tokens >= int(args.max_pass_tokens):
                     stopped_by_pass_cap = True
@@ -1046,6 +1059,27 @@ def build_streaming_tokens(args: argparse.Namespace) -> None:
                 cur_tr_after = int(train_state["tokens_written"]) + len(train_buf)
                 if len(train_buf) >= 262_144 or cur_tr_after >= int(args.target_tokens):
                     flush_all(tf, vf, force_state=(cur_tr_after >= next_save_at))
+
+                now_log = time.perf_counter()
+                if cur_tr_after >= next_log_at or (now_log - t_last_log) >= 15.0:
+                    dt_log = max(now_log - t_start, 1e-6)
+                    tok_s = pass_tokens / dt_log
+                    pct = min(100.0, 100.0 * cur_tr_after / max(1, int(args.target_tokens)))
+                    rem_tok = max(0, int(args.target_tokens) - cur_tr_after)
+                    eta_s = rem_tok / max(tok_s, 1.0) if tok_s > 0 else 0.0
+                    s_parts = " ".join(
+                        f"{k}={int(train_state['streams'][k]['tokens_written'])/1e6:.1f}M"
+                        for k in ("id", "bps", "code", "edu", "reasoning")
+                        if k in active_streams
+                    )
+                    print(
+                        f"  [Build] {fmt_bar(cur_tr_after, int(args.target_tokens))} {pct:5.1f}% "
+                        f"({cur_tr_after:,}/{int(args.target_tokens):,}) | {tok_s:,.0f} tok/s | "
+                        f"{s_parts} | ETA {eta_s:.0f}s",
+                        flush=True,
+                    )
+                    t_last_log = now_log
+                    next_log_at = cur_tr_after + log_step
 
             if int(train_state["tokens_written"]) + len(train_buf) == 0 and not stopped_by_pass_cap:
                 raise RuntimeError("Zero train tokens produced from configured sources.")
