@@ -1,20 +1,22 @@
 //! Thread-safe (`Send + Sync`), zero-autograd INT8 quantized decoder with incremental KV-cache.
 //!
-//! Designed for loading larger GPU-trained `.safetensors` checkpoints directly into
-//! memory-efficient INT8 weights without allocating `Rc<RefCell<Node>>` autograd graphs.
+//! Optimized for CPU execution via column-major INT8 layout, runtime AVX2+FMA SIMD kernels,
+//! a persistent `CpuPool`, zero-alloc scratch reuse, and parallel direct `.safetensors` quantization.
 
 use crate::kv_cache::{
-    apply_rope_2d, causal_attention_cached, rms_norm_rows, sample_next_token, silu_mul_into,
-    KvCache, LayerKvCache,
+    apply_rope_2d, causal_attention_cached_into, rms_norm_rows_into, sample_next_token,
+    silu_mul_into, KvCache, LayerKvCache,
 };
-use crate::quant::QuantizedMatrixInt8;
+use crate::pool::parallel_for;
+use crate::quant::{matmul_multi_m1_into, QuantizedMatrixInt8};
 use allstats_autograd::precompute_rope_freqs;
 use allstats_llm::{format_chat_messages, ChatMessage};
-use allstats_nn::load_safetensors;
+use allstats_nn::{parse_safetensors_header, SafetensorsTensorView};
 use allstats_tensor::{JsonValue, SeededRng, Tensor, TensorError};
 use allstats_tokenizer::{BpeTokenizer, Tokenizer};
 use allstats_transformer::{TransformerConfig, TransformerDecoder};
 use std::collections::BTreeMap;
+use std::fs;
 use std::path::Path;
 
 #[derive(Debug, Clone)]
@@ -44,6 +46,23 @@ impl QuantizedBlock {
     }
 }
 
+/// Reusable activation scratch buffers across layers and decoding steps (avoids hot-loop allocations).
+#[derive(Debug, Default, Clone)]
+pub struct DecodeScratch {
+    pub h: Vec<f32>,
+    pub normed: Vec<f32>,
+    pub q: Vec<f32>,
+    pub k: Vec<f32>,
+    pub v: Vec<f32>,
+    pub attn_out: Vec<f32>,
+    pub proj: Vec<f32>,
+    pub gate: Vec<f32>,
+    pub up: Vec<f32>,
+    pub ffn_out: Vec<f32>,
+    pub logits: Vec<f32>,
+    pub scores: Vec<f32>,
+}
+
 /// Lock-free (`Send + Sync`) INT8 quantized causal decoder for concurrent multi-thread serving.
 #[derive(Debug, Clone)]
 pub struct QuantizedDecoder {
@@ -56,21 +75,31 @@ pub struct QuantizedDecoder {
     pub sin: Tensor,
 }
 
-fn take_tensor<'a>(
-    tensors: &'a BTreeMap<String, Tensor>,
+fn take_view<'a>(
+    views: &'a BTreeMap<String, SafetensorsTensorView>,
     name: &str,
     expected_shape: &[usize],
-) -> Result<&'a Tensor, String> {
-    let t = tensors
+) -> Result<&'a SafetensorsTensorView, String> {
+    let v = views
         .get(name)
         .ok_or_else(|| format!("safetensors missing parameter '{name}'"))?;
-    if t.shape != expected_shape {
+    if v.shape != expected_shape {
         return Err(format!(
             "shape mismatch for '{name}': expected {expected_shape:?}, got {:?}",
-            t.shape
+            v.shape
         ));
     }
-    Ok(t)
+    Ok(v)
+}
+
+fn decode_f32_le(data_buf: &[u8], view: &SafetensorsTensorView) -> Vec<f32> {
+    let slice = &data_buf[view.start..view.end];
+    let mut out = Vec::with_capacity(slice.len() / 4);
+    let (chunks, _) = slice.as_chunks::<4>();
+    for &c in chunks {
+        out.push(f32::from_le_bytes(c));
+    }
+    out
 }
 
 impl QuantizedDecoder {
@@ -101,9 +130,14 @@ impl QuantizedDecoder {
         })
     }
 
-    /// Loads an FP32 `.safetensors` checkpoint directly into INT8 weights without building an autograd graph.
+    /// Loads an FP32 `.safetensors` checkpoint directly into INT8 weights in parallel without
+    /// building an autograd graph or duplicating all weights as intermediate `Vec<f32>`.
     pub fn load_safetensors<P: AsRef<Path>>(path: P) -> Result<Self, String> {
-        let (tensors, meta) = load_safetensors(path)?;
+        let bytes =
+            fs::read(path.as_ref()).map_err(|e| format!("failed to read safetensors: {e}"))?;
+        let (header_end, views, meta) = parse_safetensors_header(&bytes)?;
+        let data_buf = &bytes[header_end..];
+
         let cfg_str = meta
             .get("allstats_config")
             .ok_or_else(|| "safetensors missing '__metadata__.allstats_config'".to_string())?;
@@ -112,44 +146,78 @@ impl QuantizedDecoder {
         cfg.validate()?;
 
         let (v, d, ffn) = (cfg.vocab_size, cfg.d_model, cfg.ffn_dim);
-        let token_emb = take_tensor(&tensors, "token_emb.weight", &[v, d])?
-            .data
-            .clone();
+        let token_emb = decode_f32_le(data_buf, take_view(&views, "token_emb.weight", &[v, d])?);
+        let final_norm_gamma =
+            decode_f32_le(data_buf, take_view(&views, "final_norm.gamma", &[d])?);
 
-        let mut blocks = Vec::with_capacity(cfg.n_layers);
+        let mut norm1_gammas = Vec::with_capacity(cfg.n_layers);
+        let mut norm2_gammas = Vec::with_capacity(cfg.n_layers);
+        // Validate & schedule all quantized matrices upfront; place largest (`lm_head`) first for LPT balance.
+        let mut specs: Vec<(usize, usize, usize, usize)> = Vec::with_capacity(cfg.n_layers * 7 + 1);
+        let lm_view = take_view(&views, "lm_head.weight", &[d, v])?;
+        specs.push((lm_view.start, lm_view.end, d, v));
+
         for idx in 0..cfg.n_layers {
-            let q = |suffix: &str, shape: &[usize]| -> Result<QuantizedMatrixInt8, String> {
-                let key = format!("blocks.{idx}.{suffix}");
-                let t = take_tensor(&tensors, &key, shape)?;
-                QuantizedMatrixInt8::from_tensor(t).map_err(|e| format!("{e}"))
+            norm1_gammas.push(decode_f32_le(
+                data_buf,
+                take_view(&views, &format!("blocks.{idx}.norm1.gamma"), &[d])?,
+            ));
+            norm2_gammas.push(decode_f32_le(
+                data_buf,
+                take_view(&views, &format!("blocks.{idx}.norm2.gamma"), &[d])?,
+            ));
+            for (suffix, rows, cols) in [
+                ("attn.wq.weight", d, d),
+                ("attn.wk.weight", d, d),
+                ("attn.wv.weight", d, d),
+                ("attn.wo.weight", d, d),
+                ("ffn.w_gate.weight", d, ffn),
+                ("ffn.w_up.weight", d, ffn),
+                ("ffn.w_down.weight", ffn, d),
+            ] {
+                let tv = take_view(&views, &format!("blocks.{idx}.{suffix}"), &[rows, cols])?;
+                specs.push((tv.start, tv.end, rows, cols));
+            }
+        }
+
+        let mut results: Vec<Option<Result<QuantizedMatrixInt8, String>>> =
+            (0..specs.len()).map(|_| None).collect();
+        let res_addr = results.as_mut_ptr() as usize;
+        parallel_for(specs.len(), 1, |start_i, end_i| {
+            // Safety: `parallel_for` partitions `[0, specs.len())` into disjoint intervals.
+            let out_slice = unsafe {
+                std::slice::from_raw_parts_mut(
+                    (res_addr as *mut Option<Result<QuantizedMatrixInt8, String>>).add(start_i),
+                    end_i - start_i,
+                )
             };
-            let norm1_gamma = take_tensor(&tensors, &format!("blocks.{idx}.norm1.gamma"), &[d])?
-                .data
-                .clone();
-            let norm2_gamma = take_tensor(&tensors, &format!("blocks.{idx}.norm2.gamma"), &[d])?
-                .data
-                .clone();
+            for (offset, slot) in out_slice.iter_mut().enumerate() {
+                let (st, en, rows, cols) = specs[start_i + offset];
+                *slot = Some(
+                    QuantizedMatrixInt8::from_le_bytes(&data_buf[st..en], rows, cols)
+                        .map_err(|e| format!("{e}")),
+                );
+            }
+        });
+
+        let mut iter = results.into_iter().map(|opt| opt.expect("quant slot"));
+        let lm_head = iter.next().expect("lm_head slot")?;
+        let mut blocks = Vec::with_capacity(cfg.n_layers);
+        for (n1, n2) in norm1_gammas.into_iter().zip(norm2_gammas) {
             blocks.push(QuantizedBlock {
-                norm1_gamma,
-                wq: q("attn.wq.weight", &[d, d])?,
-                wk: q("attn.wk.weight", &[d, d])?,
-                wv: q("attn.wv.weight", &[d, d])?,
-                wo: q("attn.wo.weight", &[d, d])?,
-                norm2_gamma,
-                w_gate: q("ffn.w_gate.weight", &[d, ffn])?,
-                w_up: q("ffn.w_up.weight", &[d, ffn])?,
-                w_down: q("ffn.w_down.weight", &[ffn, d])?,
+                norm1_gamma: n1,
+                wq: iter.next().expect("wq")?,
+                wk: iter.next().expect("wk")?,
+                wv: iter.next().expect("wv")?,
+                wo: iter.next().expect("wo")?,
+                norm2_gamma: n2,
+                w_gate: iter.next().expect("w_gate")?,
+                w_up: iter.next().expect("w_up")?,
+                w_down: iter.next().expect("w_down")?,
             });
         }
 
-        let final_norm_gamma = take_tensor(&tensors, "final_norm.gamma", &[d])?
-            .data
-            .clone();
-        let lm_head =
-            QuantizedMatrixInt8::from_tensor(take_tensor(&tensors, "lm_head.weight", &[d, v])?)
-                .map_err(|e| format!("{e}"))?;
         let (cos, sin) = precompute_rope_freqs(cfg.max_seq_len, cfg.head_dim(), cfg.rope_base);
-
         Ok(Self {
             config: cfg,
             token_emb,
@@ -179,19 +247,29 @@ impl QuantizedDecoder {
 
     pub fn new_cache(&self) -> KvCache {
         let head_dim = self.config.head_dim();
+        let prealloc_tokens = self.config.max_seq_len.min(256);
+        let prealloc_floats = prealloc_tokens * self.config.n_heads * head_dim;
         KvCache {
             layers: (0..self.config.n_layers)
-                .map(|_| LayerKvCache::new(self.config.n_heads, head_dim))
+                .map(|_| LayerKvCache {
+                    k: Vec::with_capacity(prealloc_floats),
+                    v: Vec::with_capacity(prealloc_floats),
+                    seq_len: 0,
+                    n_heads: self.config.n_heads,
+                    head_dim,
+                })
                 .collect(),
             max_seq_len: self.config.max_seq_len,
         }
     }
 
-    pub fn forward_step(
+    /// Runs one prefill or decode step reusing `scratch` buffers (`scratch.logits` holds `[t_new, vocab_size]`).
+    pub fn forward_step_with_scratch(
         &self,
         token_ids: &[usize],
         cache: &mut KvCache,
-    ) -> Result<Tensor, TensorError> {
+        scratch: &mut DecodeScratch,
+    ) -> Result<(), TensorError> {
         let t_new = token_ids.len();
         if t_new == 0 {
             return Err(TensorError::EmptyInput("QuantizedDecoder::forward_step"));
@@ -206,12 +284,14 @@ impl QuantizedDecoder {
 
         let cfg = &self.config;
         let d_model = cfg.d_model;
+        let ffn_dim = cfg.ffn_dim;
         let n_heads = cfg.n_heads;
         let head_dim = cfg.head_dim();
         let half = head_dim / 2;
         let scale = 1.0_f32 / (head_dim as f32).sqrt();
 
-        let mut h = Vec::with_capacity(t_new * d_model);
+        scratch.h.clear();
+        scratch.h.reserve(t_new * d_model);
         for &tok_id in token_ids {
             if tok_id >= cfg.vocab_size {
                 return Err(TensorError::InvalidShape(format!(
@@ -220,27 +300,80 @@ impl QuantizedDecoder {
                 )));
             }
             let off = tok_id * d_model;
-            h.extend_from_slice(&self.token_emb[off..off + d_model]);
+            scratch
+                .h
+                .extend_from_slice(&self.token_emb[off..off + d_model]);
         }
 
+        let td = t_new * d_model;
+        let tf = t_new * ffn_dim;
+        scratch.normed.resize(td, 0.0);
+        scratch.q.resize(td, 0.0);
+        scratch.k.resize(td, 0.0);
+        scratch.v.resize(td, 0.0);
+        scratch.attn_out.resize(td, 0.0);
+        scratch.proj.resize(td, 0.0);
+        scratch.gate.resize(tf, 0.0);
+        scratch.up.resize(tf, 0.0);
+        scratch.ffn_out.resize(td, 0.0);
+        scratch.logits.resize(t_new * cfg.vocab_size, 0.0);
+
         for (layer_idx, block) in self.blocks.iter().enumerate() {
-            let normed1 = rms_norm_rows(&h, t_new, d_model, &block.norm1_gamma, cfg.rms_eps);
-            let mut q = block.wq.matmul_rows(&normed1, t_new)?;
-            let mut k = block.wk.matmul_rows(&normed1, t_new)?;
-            let v = block.wv.matmul_rows(&normed1, t_new)?;
+            rms_norm_rows_into(
+                &scratch.h,
+                t_new,
+                d_model,
+                &block.norm1_gamma,
+                cfg.rms_eps,
+                &mut scratch.normed,
+            );
+            if t_new == 1 {
+                matmul_multi_m1_into(
+                    &mut [
+                        (&block.wq, &mut scratch.q),
+                        (&block.wk, &mut scratch.k),
+                        (&block.wv, &mut scratch.v),
+                    ],
+                    &scratch.normed,
+                )?;
+            } else {
+                block
+                    .wq
+                    .matmul_rows_into(&scratch.normed, t_new, &mut scratch.q)?;
+                block
+                    .wk
+                    .matmul_rows_into(&scratch.normed, t_new, &mut scratch.k)?;
+                block
+                    .wv
+                    .matmul_rows_into(&scratch.normed, t_new, &mut scratch.v)?;
+            }
 
             apply_rope_2d(
-                &mut q, t_new, n_heads, head_dim, half, &self.cos, &self.sin, start_pos,
+                &mut scratch.q,
+                t_new,
+                n_heads,
+                head_dim,
+                half,
+                &self.cos,
+                &self.sin,
+                start_pos,
             );
             apply_rope_2d(
-                &mut k, t_new, n_heads, head_dim, half, &self.cos, &self.sin, start_pos,
+                &mut scratch.k,
+                t_new,
+                n_heads,
+                head_dim,
+                half,
+                &self.cos,
+                &self.sin,
+                start_pos,
             );
 
             let layer_cache = &mut cache.layers[layer_idx];
-            layer_cache.append_step(&k, &v, t_new);
+            layer_cache.append_step(&scratch.k, &scratch.v, t_new);
 
-            let attn_out = causal_attention_cached(
-                &q,
+            causal_attention_cached_into(
+                &scratch.q,
                 layer_cache,
                 t_new,
                 start_pos,
@@ -248,25 +381,72 @@ impl QuantizedDecoder {
                 n_heads,
                 head_dim,
                 scale,
+                &mut scratch.attn_out,
+                &mut scratch.scores,
             );
-            let proj = block.wo.matmul_rows(&attn_out, t_new)?;
-            for (hi, pi) in h.iter_mut().zip(proj.iter()) {
+            block
+                .wo
+                .matmul_rows_into(&scratch.attn_out, t_new, &mut scratch.proj)?;
+            for (hi, pi) in scratch.h.iter_mut().zip(scratch.proj.iter()) {
                 *hi += *pi;
             }
 
-            let normed2 = rms_norm_rows(&h, t_new, d_model, &block.norm2_gamma, cfg.rms_eps);
-            let mut g = block.w_gate.matmul_rows(&normed2, t_new)?;
-            let u = block.w_up.matmul_rows(&normed2, t_new)?;
-            silu_mul_into(&mut g, &u);
-            let ffn_out = block.w_down.matmul_rows(&g, t_new)?;
-            for (hi, fi) in h.iter_mut().zip(ffn_out.iter()) {
+            rms_norm_rows_into(
+                &scratch.h,
+                t_new,
+                d_model,
+                &block.norm2_gamma,
+                cfg.rms_eps,
+                &mut scratch.normed,
+            );
+            if t_new == 1 {
+                matmul_multi_m1_into(
+                    &mut [
+                        (&block.w_gate, &mut scratch.gate),
+                        (&block.w_up, &mut scratch.up),
+                    ],
+                    &scratch.normed,
+                )?;
+            } else {
+                block
+                    .w_gate
+                    .matmul_rows_into(&scratch.normed, t_new, &mut scratch.gate)?;
+                block
+                    .w_up
+                    .matmul_rows_into(&scratch.normed, t_new, &mut scratch.up)?;
+            }
+            silu_mul_into(&mut scratch.gate, &scratch.up);
+            block
+                .w_down
+                .matmul_rows_into(&scratch.gate, t_new, &mut scratch.ffn_out)?;
+            for (hi, fi) in scratch.h.iter_mut().zip(scratch.ffn_out.iter()) {
                 *hi += *fi;
             }
         }
 
-        let final_h = rms_norm_rows(&h, t_new, d_model, &self.final_norm_gamma, cfg.rms_eps);
-        let logits = self.lm_head.matmul_rows(&final_h, t_new)?;
-        Tensor::new(logits, vec![t_new, cfg.vocab_size])
+        rms_norm_rows_into(
+            &scratch.h,
+            t_new,
+            d_model,
+            &self.final_norm_gamma,
+            cfg.rms_eps,
+            &mut scratch.normed,
+        );
+        self.lm_head
+            .matmul_rows_into(&scratch.normed, t_new, &mut scratch.logits)
+    }
+
+    pub fn forward_step(
+        &self,
+        token_ids: &[usize],
+        cache: &mut KvCache,
+    ) -> Result<Tensor, TensorError> {
+        let mut scratch = DecodeScratch::default();
+        self.forward_step_with_scratch(token_ids, cache, &mut scratch)?;
+        Tensor::new(
+            scratch.logits,
+            vec![token_ids.len(), self.config.vocab_size],
+        )
     }
 
     pub fn generate_quantized(
@@ -288,11 +468,12 @@ impl QuantizedDecoder {
         }
 
         let mut cache = self.new_cache();
-        let prefill_logits = self.forward_step(&ids, &mut cache)?;
+        let mut scratch = DecodeScratch::default();
+        self.forward_step_with_scratch(&ids, &mut cache, &mut scratch)?;
         let v = self.config.vocab_size;
-        let mut last_logits = prefill_logits.data[(ids.len() - 1) * v..ids.len() * v].to_vec();
+        let mut last_logits = scratch.logits[(ids.len() - 1) * v..ids.len() * v].to_vec();
 
-        for _ in 0..max_new_tokens {
+        for step in 0..max_new_tokens {
             if cache.seq_len() >= max_ctx {
                 break;
             }
@@ -307,8 +488,10 @@ impl QuantizedDecoder {
                 break;
             }
             ids.push(next_id);
-            let step_logits = self.forward_step(&[next_id], &mut cache)?;
-            last_logits = step_logits.data;
+            if step + 1 < max_new_tokens && cache.seq_len() < max_ctx {
+                self.forward_step_with_scratch(&[next_id], &mut cache, &mut scratch)?;
+                last_logits.copy_from_slice(&scratch.logits[..v]);
+            }
         }
 
         Ok(tokenizer.decode(&ids))
@@ -338,29 +521,32 @@ impl QuantizedDecoder {
         }
 
         let mut cache = self.new_cache();
-        let prefill_logits = self.forward_step(&ids, &mut cache)?;
+        let mut scratch = DecodeScratch::default();
+        self.forward_step_with_scratch(&ids, &mut cache, &mut scratch)?;
         let v = self.config.vocab_size;
-        let mut last_logits = prefill_logits.data[(ids.len() - 1) * v..ids.len() * v].to_vec();
+        let mut last_logits = scratch.logits[(ids.len() - 1) * v..ids.len() * v].to_vec();
 
         let rep_penalty = 1.15_f32;
-        let mut gen_ids = Vec::new();
+        let mut gen_ids = Vec::with_capacity(max_new_tokens);
+        let mut seen_toks = Vec::with_capacity(128);
+        let end_tok = tokenizer.encode_with_special("<|end|>", true, false);
+        let single_end_id = if end_tok.len() == 1 {
+            Some(end_tok[0])
+        } else {
+            None
+        };
+
         for step in 0..max_new_tokens {
             if cache.seq_len() >= max_ctx {
                 break;
             }
-            // Match PyTorch `generate()`: penalize tokens from the latest 128 context+generated tokens
-            // to curb multi-turn verbatim copying of earlier assistant replies.
             let total_seen = ids.len() + gen_ids.len();
             let start = total_seen.saturating_sub(128);
-            let mut seen_toks: Vec<usize> = ids
-                .iter()
-                .chain(gen_ids.iter())
-                .skip(start)
-                .copied()
-                .collect();
+            seen_toks.clear();
+            seen_toks.extend(ids.iter().chain(gen_ids.iter()).skip(start).copied());
             seen_toks.sort_unstable();
             seen_toks.dedup();
-            for tok_id in seen_toks {
+            for &tok_id in &seen_toks {
                 if let Some(val) = last_logits.get_mut(tok_id) {
                     *val = if *val > 0.0 {
                         *val / rep_penalty
@@ -376,20 +562,19 @@ impl QuantizedDecoder {
                 rng,
                 tokenizer.eos_id(),
             )?;
-            if next_id == tokenizer.eos_id() {
+            if next_id == tokenizer.eos_id() || single_end_id == Some(next_id) {
                 break;
             }
             gen_ids.push(next_id);
-            let partial = tokenizer.decode(&gen_ids);
-            if partial.contains("<|end|>")
-                || partial.contains("<|user|>")
-                || partial.contains("<|system|>")
+            let tail_start = gen_ids.len().saturating_sub(10);
+            let tail = tokenizer.decode(&gen_ids[tail_start..]);
+            if tail.contains("<|end|>") || tail.contains("<|user|>") || tail.contains("<|system|>")
             {
                 break;
             }
             if step + 1 < max_new_tokens && cache.seq_len() < max_ctx {
-                let step_logits = self.forward_step(&[next_id], &mut cache)?;
-                last_logits = step_logits.data;
+                self.forward_step_with_scratch(&[next_id], &mut cache, &mut scratch)?;
+                last_logits.copy_from_slice(&scratch.logits[..v]);
             }
         }
 

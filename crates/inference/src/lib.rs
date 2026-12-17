@@ -1,4 +1,5 @@
 pub mod kv_cache;
+pub mod pool;
 pub mod quant;
 pub mod quant_decoder;
 pub mod registry;
@@ -360,5 +361,45 @@ mod tests {
         assert!(!reply.contains("<|end|>"));
         assert!(!reply.contains("<|user|>"));
         assert!(!reply.contains("<|system|>"));
+    }
+
+    #[test]
+    fn test_parallel_int8_matmul_multi_and_scratch_parity() {
+        let mut rng = SeededRng::seed_from_u64(123);
+        let (rows, cols) = (97, 131);
+        let t_a = Tensor::randn(vec![rows, cols], 0.0, 0.8, &mut rng);
+        let t_b = Tensor::randn(vec![rows, 73], 0.0, 0.8, &mut rng);
+
+        let raw_bytes: Vec<u8> = t_a.data.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let qa = QuantizedMatrixInt8::from_tensor(&t_a).unwrap();
+        let qa_bytes = QuantizedMatrixInt8::from_le_bytes(&raw_bytes, rows, cols).unwrap();
+        assert_eq!(qa.data, qa_bytes.data);
+        assert_eq!(qa.scales, qa_bytes.scales);
+
+        // Multi-row prefill (m=5 exercises 4-row tile + 1-row tail across parallel column chunks)
+        let x5 = Tensor::randn(vec![5, rows], 0.0, 1.0, &mut rng);
+        let deq = qa.dequantize();
+        let ref_y5 = x5.matmul(&deq).unwrap();
+        let q_y5 = qa.matmul_f32_lhs(&x5).unwrap();
+        let (_mse, max_diff5, cos5) = quantization_error(&ref_y5, &q_y5);
+        assert!(
+            cos5 > 0.99999 && max_diff5 < 1e-4,
+            "m=5 parity diff={max_diff5}, cos={cos5}"
+        );
+
+        // Shared m=1 multi-projection matches single matmul_rows_into
+        let x1 = Tensor::randn(vec![1, rows], 0.0, 1.0, &mut rng);
+        let qb = QuantizedMatrixInt8::from_tensor(&t_b).unwrap();
+        let exp_a = qa.matmul_rows(&x1.data, 1).unwrap();
+        let exp_b = qb.matmul_rows(&x1.data, 1).unwrap();
+        let mut got_a = vec![0.0_f32; cols];
+        let mut got_b = vec![0.0_f32; 73];
+        quant::matmul_multi_m1_into(&mut [(&qa, &mut got_a), (&qb, &mut got_b)], &x1.data).unwrap();
+        for (a, b) in exp_a.iter().zip(got_a.iter()) {
+            assert!((a - b).abs() < 1e-5, "multi-m1 mismatch a: {a} vs {b}");
+        }
+        for (a, b) in exp_b.iter().zip(got_b.iter()) {
+            assert!((a - b).abs() < 1e-5, "multi-m1 mismatch b: {a} vs {b}");
+        }
     }
 }

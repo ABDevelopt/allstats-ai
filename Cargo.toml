@@ -50,3 +50,8 @@ allstats-datasets.workspace = true
 allstats-transformer.workspace = true
 allstats-eval.workspace = true
 allstats-inference.workspace = true
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1

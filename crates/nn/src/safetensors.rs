@@ -74,12 +74,23 @@ pub fn save_safetensors<P: AsRef<Path>>(
     fs::write(path_ref, out).map_err(|e| format!("failed to write safetensors: {e}"))
 }
 
-/// Decoded tensors and string `__metadata__` map loaded from a `.safetensors` file.
-pub type LoadedSafetensors = (BTreeMap<String, Tensor>, BTreeMap<String, String>);
+/// Byte-slice descriptor of one `F32` tensor inside a `.safetensors` payload buffer.
+#[derive(Debug, Clone)]
+pub struct SafetensorsTensorView {
+    pub shape: Vec<usize>,
+    pub start: usize,
+    pub end: usize,
+}
 
-/// Loads `F32` tensors and `__metadata__` from a `.safetensors` file with strict bounds checking.
-pub fn load_safetensors<P: AsRef<Path>>(path: P) -> Result<LoadedSafetensors, String> {
-    let bytes = fs::read(path.as_ref()).map_err(|e| format!("failed to read safetensors: {e}"))?;
+/// Decoded tensor views (`[start, end)` relative to `&bytes[data_offset..]`) and `__metadata__`.
+pub type SafetensorsHeaderIndex = (
+    usize,
+    BTreeMap<String, SafetensorsTensorView>,
+    BTreeMap<String, String>,
+);
+
+/// Parses `.safetensors` header, `__metadata__`, and bounds-checked tensor byte ranges without allocating `Vec<f32>`.
+pub fn parse_safetensors_header(bytes: &[u8]) -> Result<SafetensorsHeaderIndex, String> {
     if bytes.len() < 8 {
         return Err("invalid safetensors file: smaller than 8-byte header length".to_string());
     }
@@ -105,7 +116,7 @@ pub fn load_safetensors<P: AsRef<Path>>(path: P) -> Result<LoadedSafetensors, St
         .as_object()
         .ok_or_else(|| "safetensors header must be a JSON object".to_string())?;
 
-    let data_buf = &bytes[header_end..];
+    let data_len = bytes.len() - header_end;
     let mut metadata = BTreeMap::new();
     if let Some(meta_val) = obj.get("__metadata__") {
         let meta_obj = meta_val
@@ -119,7 +130,7 @@ pub fn load_safetensors<P: AsRef<Path>>(path: P) -> Result<LoadedSafetensors, St
         }
     }
 
-    let mut tensors = BTreeMap::new();
+    let mut views = BTreeMap::new();
     for (name, val) in obj {
         if name == "__metadata__" {
             continue;
@@ -163,10 +174,9 @@ pub fn load_safetensors<P: AsRef<Path>>(path: P) -> Result<LoadedSafetensors, St
         let end = offsets[1]
             .as_usize()
             .ok_or_else(|| format!("invalid end offset for '{name}'"))?;
-        if start > end || end > data_buf.len() {
+        if start > end || end > data_len {
             return Err(format!(
-                "out-of-bounds offsets [{start}, {end}] for '{name}' (data len {})",
-                data_buf.len()
+                "out-of-bounds offsets [{start}, {end}] for '{name}' (data len {data_len})"
             ));
         }
         let expected_bytes = numel
@@ -178,15 +188,31 @@ pub fn load_safetensors<P: AsRef<Path>>(path: P) -> Result<LoadedSafetensors, St
                 end - start
             ));
         }
+        views.insert(name.clone(), SafetensorsTensorView { shape, start, end });
+    }
 
-        let slice = &data_buf[start..end];
-        let mut floats = Vec::with_capacity(numel);
+    Ok((header_end, views, metadata))
+}
+
+/// Decoded tensors and string `__metadata__` map loaded from a `.safetensors` file.
+pub type LoadedSafetensors = (BTreeMap<String, Tensor>, BTreeMap<String, String>);
+
+/// Loads `F32` tensors and `__metadata__` from a `.safetensors` file with strict bounds checking.
+pub fn load_safetensors<P: AsRef<Path>>(path: P) -> Result<LoadedSafetensors, String> {
+    let bytes = fs::read(path.as_ref()).map_err(|e| format!("failed to read safetensors: {e}"))?;
+    let (header_end, views, metadata) = parse_safetensors_header(&bytes)?;
+    let data_buf = &bytes[header_end..];
+
+    let mut tensors = BTreeMap::new();
+    for (name, view) in views {
+        let slice = &data_buf[view.start..view.end];
+        let mut floats = Vec::with_capacity((view.end - view.start) / 4);
         let (chunks, _) = slice.as_chunks::<4>();
         for &chunk in chunks {
             floats.push(f32::from_le_bytes(chunk));
         }
-        let tensor = Tensor::new(floats, shape).map_err(|e| format!("{e}"))?;
-        tensors.insert(name.clone(), tensor);
+        let tensor = Tensor::new(floats, view.shape).map_err(|e| format!("{e}"))?;
+        tensors.insert(name, tensor);
     }
 
     Ok((tensors, metadata))

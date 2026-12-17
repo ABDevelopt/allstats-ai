@@ -10,7 +10,9 @@ pub use layers::{Dropout, Embedding, Linear};
 pub use loss::{cross_entropy_loss, infonce_loss, l2_normalize, mse_loss, triplet_loss};
 pub use module::Module;
 pub use norm::{LayerNorm, RMSNorm};
-pub use safetensors::{load_safetensors, save_safetensors};
+pub use safetensors::{
+    load_safetensors, parse_safetensors_header, save_safetensors, SafetensorsTensorView,
+};
 
 #[cfg(test)]
 mod tests {

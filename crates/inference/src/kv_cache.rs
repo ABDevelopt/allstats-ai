@@ -210,6 +210,105 @@ impl<'a> CachedDecoder<'a> {
     }
 }
 
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn dot_f32_avx2(a: &[f32], b: &[f32]) -> f32 {
+    use std::arch::x86_64::*;
+
+    let len = a.len();
+    let pa = a.as_ptr();
+    let pb = b.as_ptr();
+    let mut acc0 = _mm256_setzero_ps();
+    let mut acc1 = _mm256_setzero_ps();
+    let mut k = 0usize;
+    while k + 16 <= len {
+        acc0 = _mm256_fmadd_ps(_mm256_loadu_ps(pa.add(k)), _mm256_loadu_ps(pb.add(k)), acc0);
+        acc1 = _mm256_fmadd_ps(
+            _mm256_loadu_ps(pa.add(k + 8)),
+            _mm256_loadu_ps(pb.add(k + 8)),
+            acc1,
+        );
+        k += 16;
+    }
+    acc0 = _mm256_add_ps(acc0, acc1);
+    while k + 8 <= len {
+        acc0 = _mm256_fmadd_ps(_mm256_loadu_ps(pa.add(k)), _mm256_loadu_ps(pb.add(k)), acc0);
+        k += 8;
+    }
+    let sum128 = _mm_add_ps(_mm256_castps256_ps128(acc0), _mm256_extractf128_ps(acc0, 1));
+    let mut tmp = [0.0_f32; 4];
+    _mm_storeu_ps(tmp.as_mut_ptr(), sum128);
+    let mut sum = tmp[0] + tmp[1] + tmp[2] + tmp[3];
+    while k < len {
+        sum += *pa.add(k) * *pb.add(k);
+        k += 1;
+    }
+    sum
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn axpy_f32_avx2(dst: &mut [f32], alpha: f32, src: &[f32]) {
+    use std::arch::x86_64::*;
+
+    let len = dst.len();
+    let pd = dst.as_mut_ptr();
+    let ps = src.as_ptr();
+    let va = _mm256_set1_ps(alpha);
+    let mut k = 0usize;
+    while k + 16 <= len {
+        let d0 = _mm256_fmadd_ps(va, _mm256_loadu_ps(ps.add(k)), _mm256_loadu_ps(pd.add(k)));
+        let d1 = _mm256_fmadd_ps(
+            va,
+            _mm256_loadu_ps(ps.add(k + 8)),
+            _mm256_loadu_ps(pd.add(k + 8)),
+        );
+        _mm256_storeu_ps(pd.add(k), d0);
+        _mm256_storeu_ps(pd.add(k + 8), d1);
+        k += 16;
+    }
+    while k + 8 <= len {
+        let d0 = _mm256_fmadd_ps(va, _mm256_loadu_ps(ps.add(k)), _mm256_loadu_ps(pd.add(k)));
+        _mm256_storeu_ps(pd.add(k), d0);
+        k += 8;
+    }
+    while k < len {
+        *pd.add(k) += alpha * *ps.add(k);
+        k += 1;
+    }
+}
+
+#[inline]
+pub(crate) fn dot_f32(a: &[f32], b: &[f32]) -> f32 {
+    debug_assert_eq!(a.len(), b.len());
+    #[cfg(target_arch = "x86_64")]
+    {
+        if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {
+            return unsafe { dot_f32_avx2(a, b) };
+        }
+    }
+    let mut sum = 0.0_f32;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        sum += x * y;
+    }
+    sum
+}
+
+#[inline]
+pub(crate) fn axpy_f32(dst: &mut [f32], alpha: f32, src: &[f32]) {
+    debug_assert_eq!(dst.len(), src.len());
+    #[cfg(target_arch = "x86_64")]
+    {
+        if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {
+            unsafe { axpy_f32_avx2(dst, alpha, src) };
+            return;
+        }
+    }
+    for (d, &s) in dst.iter_mut().zip(src.iter()) {
+        *d += alpha * s;
+    }
+}
+
 pub(crate) fn sample_next_token(
     logits: &mut [f32],
     temperature: f32,
@@ -217,33 +316,94 @@ pub(crate) fn sample_next_token(
     rng: &mut SeededRng,
     fallback_id: usize,
 ) -> Result<usize, TensorError> {
+    if logits.is_empty() {
+        return Ok(fallback_id);
+    }
     if temperature <= 0.0 {
-        return Ok(logits
-            .iter()
-            .enumerate()
-            .max_by(|a, b| a.1.partial_cmp(b.1).unwrap_or(std::cmp::Ordering::Equal))
-            .map(|(i, _)| i)
-            .unwrap_or(fallback_id));
-    }
-    for v in logits.iter_mut() {
-        *v /= temperature;
-    }
-    if let Some(k) = top_k {
-        if k > 0 && k < logits.len() {
-            let mut sorted = logits.to_vec();
-            sorted.sort_by(|a, b| b.partial_cmp(a).unwrap_or(std::cmp::Ordering::Equal));
-            let threshold = sorted[k - 1];
-            for v in logits.iter_mut() {
-                if *v < threshold {
-                    *v = f32::NEG_INFINITY;
-                }
+        let mut best_i = fallback_id.min(logits.len() - 1);
+        let mut best_v = f32::NEG_INFINITY;
+        for (i, &v) in logits.iter().enumerate() {
+            if v > best_v {
+                best_v = v;
+                best_i = i;
             }
         }
+        return Ok(best_i);
     }
-    let probs = Tensor::new(logits.to_vec(), vec![1, logits.len()])?
-        .softmax(1)?
-        .data;
-    Ok(rng.sample_categorical(&probs))
+
+    let inv_t = 1.0_f32 / temperature;
+    if let Some(k) = top_k {
+        if k > 0 && k < logits.len() {
+            // O(V) quickselect finds top-k indices without sorting or calling exp() across the whole vocab.
+            let mut top_idx: Vec<usize> = (0..logits.len()).collect();
+            top_idx.select_nth_unstable_by(k - 1, |&ia, &ib| {
+                logits[ib]
+                    .partial_cmp(&logits[ia])
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            });
+            top_idx.truncate(k);
+
+            let mut max_v = f32::NEG_INFINITY;
+            for &idx in &top_idx {
+                let s = logits[idx] * inv_t;
+                if s > max_v {
+                    max_v = s;
+                }
+            }
+            let mut probs = Vec::with_capacity(k);
+            let mut sum_exp = 0.0_f32;
+            for &idx in &top_idx {
+                let e = (logits[idx] * inv_t - max_v).exp();
+                sum_exp += e;
+                probs.push(e);
+            }
+            let inv_sum = 1.0_f32 / sum_exp.max(1e-12);
+            for p in &mut probs {
+                *p *= inv_sum;
+            }
+            let local_pick = rng.sample_categorical(&probs);
+            return Ok(top_idx[local_pick]);
+        }
+    }
+
+    let mut max_v = f32::NEG_INFINITY;
+    for v in logits.iter_mut() {
+        *v *= inv_t;
+        if *v > max_v {
+            max_v = *v;
+        }
+    }
+    let mut sum_exp = 0.0_f32;
+    for v in logits.iter_mut() {
+        let e = (*v - max_v).exp();
+        *v = e;
+        sum_exp += e;
+    }
+    let inv_sum = 1.0_f32 / sum_exp.max(1e-12);
+    for v in logits.iter_mut() {
+        *v *= inv_sum;
+    }
+    Ok(rng.sample_categorical(logits))
+}
+
+pub(crate) fn rms_norm_rows_into(
+    x: &[f32],
+    rows: usize,
+    dim: usize,
+    gamma: &[f32],
+    eps: f32,
+    out: &mut [f32],
+) {
+    debug_assert_eq!(out.len(), rows * dim);
+    for r in 0..rows {
+        let row = &x[r * dim..(r + 1) * dim];
+        let sq = dot_f32(row, row);
+        let inv_rms = 1.0_f32 / ((sq / (dim as f32)) + eps).sqrt();
+        let dst = &mut out[r * dim..(r + 1) * dim];
+        for ((d, &xr), &g) in dst.iter_mut().zip(row.iter()).zip(gamma.iter()) {
+            *d = xr * inv_rms * g;
+        }
+    }
 }
 
 pub(crate) fn rms_norm_rows(
@@ -254,23 +414,12 @@ pub(crate) fn rms_norm_rows(
     eps: f32,
 ) -> Vec<f32> {
     let mut out = vec![0.0_f32; rows * dim];
-    for r in 0..rows {
-        let row = &x[r * dim..(r + 1) * dim];
-        let mut sq = 0.0_f32;
-        for &v in row {
-            sq += v * v;
-        }
-        let inv_rms = 1.0_f32 / ((sq / (dim as f32)) + eps).sqrt();
-        let dst = &mut out[r * dim..(r + 1) * dim];
-        for j in 0..dim {
-            dst[j] = row[j] * inv_rms * gamma[j];
-        }
-    }
+    rms_norm_rows_into(x, rows, dim, gamma, eps, &mut out);
     out
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn causal_attention_cached(
+pub(crate) fn causal_attention_cached_into(
     q: &[f32],
     layer_cache: &LayerKvCache,
     t_new: usize,
@@ -279,10 +428,15 @@ pub(crate) fn causal_attention_cached(
     n_heads: usize,
     head_dim: usize,
     scale: f32,
-) -> Vec<f32> {
+    attn_out: &mut [f32],
+    scores_buf: &mut Vec<f32>,
+) {
     let total_len = layer_cache.seq_len;
-    let mut attn_out = vec![0.0_f32; t_new * d_model];
-    let mut scores = vec![0.0_f32; total_len];
+    attn_out.fill(0.0);
+    if scores_buf.len() < total_len {
+        scores_buf.resize(total_len, 0.0);
+    }
+    let scores = &mut scores_buf[..total_len];
     for t in 0..t_new {
         let abs_pos = start_pos + t;
         for head in 0..n_heads {
@@ -294,11 +448,7 @@ pub(crate) fn causal_attention_cached(
             for (kp, score_slot) in scores.iter_mut().take(valid_k).enumerate() {
                 let k_off = (kp * n_heads + head) * head_dim;
                 let k_vec = &layer_cache.k[k_off..k_off + head_dim];
-                let mut dot = 0.0_f32;
-                for j in 0..head_dim {
-                    dot += q_vec[j] * k_vec[j];
-                }
-                let s = dot * scale;
+                let s = dot_f32(q_vec, k_vec) * scale;
                 *score_slot = s;
                 if s > max_s {
                     max_s = s;
@@ -314,16 +464,41 @@ pub(crate) fn causal_attention_cached(
             let inv_sum = 1.0_f32 / sum_exp.max(1e-12);
 
             let out_off = t * d_model + head * head_dim;
+            let dst = &mut attn_out[out_off..out_off + head_dim];
             for (kp, &w_raw) in scores.iter().take(valid_k).enumerate() {
-                let w = w_raw * inv_sum;
                 let v_off = (kp * n_heads + head) * head_dim;
                 let v_vec = &layer_cache.v[v_off..v_off + head_dim];
-                for j in 0..head_dim {
-                    attn_out[out_off + j] += w * v_vec[j];
-                }
+                axpy_f32(dst, w_raw * inv_sum, v_vec);
             }
         }
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn causal_attention_cached(
+    q: &[f32],
+    layer_cache: &LayerKvCache,
+    t_new: usize,
+    start_pos: usize,
+    d_model: usize,
+    n_heads: usize,
+    head_dim: usize,
+    scale: f32,
+) -> Vec<f32> {
+    let mut attn_out = vec![0.0_f32; t_new * d_model];
+    let mut scores = Vec::new();
+    causal_attention_cached_into(
+        q,
+        layer_cache,
+        t_new,
+        start_pos,
+        d_model,
+        n_heads,
+        head_dim,
+        scale,
+        &mut attn_out,
+        &mut scores,
+    );
     attn_out
 }
 
