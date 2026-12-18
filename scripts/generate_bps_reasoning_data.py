@@ -169,10 +169,60 @@ def _write_jsonl_atomic(path: Path, rows: List[Dict[str, Any]]) -> Path:
     return tmp
 
 
+def _load_canonical_split_maps(
+    corpus_dir: Optional[Path],
+) -> Tuple[Dict[str, Tuple[str, str]], Dict[str, str]]:
+    """Loads document_id -> (split, family_id) and family_id -> split from processed corpus shards."""
+    doc_map: Dict[str, Tuple[str, str]] = {}
+    fam_map: Dict[str, str] = {}
+    if corpus_dir is None or not corpus_dir.is_dir():
+        return doc_map, fam_map
+    for sp in ("train", "validation", "test"):
+        p = corpus_dir / f"{sp}.jsonl"
+        if not p.is_file():
+            continue
+        with p.open("r", encoding="utf-8", errors="ignore") as f:
+            for line in f:
+                s = line.strip()
+                if not s:
+                    continue
+                try:
+                    rec = json.loads(s)
+                except json.JSONDecodeError:
+                    continue
+                if not isinstance(rec, dict):
+                    continue
+                did = str(rec.get("document_id") or "").strip()
+                fid = str(rec.get("family_id") or "").strip()
+                if did:
+                    doc_map[did] = (sp, fid)
+                if fid and fid not in fam_map:
+                    fam_map[fid] = sp
+    return doc_map, fam_map
+
+
+def _resolve_canonical_split(
+    raw_split: Any,
+    doc_id: str,
+    fam_id: str,
+    val_ratio: float,
+    doc_map: Optional[Dict[str, Tuple[str, str]]] = None,
+    fam_map: Optional[Dict[str, str]] = None,
+) -> Tuple[str, str]:
+    if doc_map and doc_id in doc_map:
+        sp, can_fid = doc_map[doc_id]
+        return sp, (can_fid or fam_id)
+    if fam_map and fam_id in fam_map:
+        return fam_map[fam_id], fam_id
+    return _normalize_split(raw_split, fam_id, val_ratio), fam_id
+
+
 def build_from_dynamic_facts(
     facts_path: Path,
     max_facts: int,
     val_ratio: float = 0.05,
+    doc_map: Optional[Dict[str, Tuple[str, str]]] = None,
+    fam_map: Optional[Dict[str, str]] = None,
 ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
     raw_recs: List[Dict[str, Any]] = []
     sft_rows: List[Dict[str, Any]] = []
@@ -215,8 +265,10 @@ def build_from_dynamic_facts(
             doc_id = str(fct.get("document_id") or "").strip()
             if not doc_id:
                 doc_id = f"bps_fact:{_deterministic_digest(fct, digest_size=8)}"
-            fam_id = str(fct.get("family_id") or "").strip() or f"reason:{doc_id}"
-            split = _normalize_split(fct.get("split"), fam_id, val_ratio)
+            raw_fam = str(fct.get("family_id") or "").strip() or f"reason:{doc_id}"
+            split, fam_id = _resolve_canonical_split(
+                fct.get("split"), doc_id, raw_fam, val_ratio, doc_map, fam_map
+            )
             version = str(fct.get("version") or manifest_version or "1.0.0").strip()
 
             dom = str(fct.get("domain_label") or "Indonesia").strip()
@@ -446,6 +498,8 @@ def build_ifeval_from_ontology(
     max_items: int,
     seed: int,
     val_ratio: float = 0.05,
+    doc_map: Optional[Dict[str, Tuple[str, str]]] = None,
+    fam_map: Optional[Dict[str, str]] = None,
 ) -> List[Dict[str, Any]]:
     if not ont_path.exists():
         return []
@@ -471,8 +525,10 @@ def build_ifeval_from_ontology(
         doc_id = str(r.get("document_id") or "").strip()
         if not doc_id:
             doc_id = f"bps_ont:{_deterministic_digest(txt, digest_size=8)}"
-        fam_id = str(r.get("family_id") or "").strip() or f"ont:{doc_id}"
-        split = _normalize_split(r.get("split"), fam_id, val_ratio)
+        raw_fam = str(r.get("family_id") or "").strip() or f"ont:{doc_id}"
+        split, fam_id = _resolve_canonical_split(
+            r.get("split"), doc_id, raw_fam, val_ratio, doc_map, fam_map
+        )
         version = str(r.get("version") or manifest_version or "1.0.0").strip()
 
         ind = str(r.get("indicator") or r.get("scheme") or "konsep statistik BPS").strip()
@@ -549,7 +605,9 @@ def main() -> None:
     parser.add_argument("--raw-out", type=Path, default=Path("data/raw/bps_synthetic_reasoning"))
     parser.add_argument("--sft-out", type=Path, default=Path("data/processed/allstats_v0.3/bps_reasoning_ifeval_sft.jsonl"))
     parser.add_argument("--sft-val-out", type=Path, default=None, help="Optional separate validation SFT JSONL output")
+    parser.add_argument("--corpus-dir", type=Path, default=None, help="Optional processed corpus dir with train/validation/test.jsonl for canonical split alignment")
     parser.add_argument("--val-ratio", type=float, default=0.05, help="Deterministic family-level validation split ratio when input lacks 'split'")
+    parser.add_argument("--include-test", action="store_true", help="Keep test-split rows in --sft-out (disabled by default to prevent leakage)")
     parser.add_argument("--max-facts", type=int, default=6000)
     parser.add_argument("--max-ifeval", type=int, default=3000)
     parser.add_argument("--seed", type=int, default=42)
@@ -557,6 +615,10 @@ def main() -> None:
 
     ont_explicit = args.ontology is not None
     ont_path = args.ontology if args.ontology is not None else Path("data/raw/bps_ontology/records.jsonl")
+    corpus_dir = args.corpus_dir if args.corpus_dir is not None else (
+        args.sft_out.parent if (args.sft_out.parent / "train.jsonl").is_file() else Path("data/processed/allstats_v0.3")
+    )
+    doc_map, fam_map = _load_canonical_split_maps(corpus_dir)
 
     facts_required = not args.optional_facts
     if facts_required and not args.facts.is_file():
@@ -569,17 +631,26 @@ def main() -> None:
     raw_recs: List[Dict[str, Any]] = []
     dyn_sft: List[Dict[str, Any]] = []
     if args.facts.is_file():
-        raw_recs, dyn_sft = build_from_dynamic_facts(args.facts, args.max_facts, val_ratio=args.val_ratio)
+        raw_recs, dyn_sft = build_from_dynamic_facts(
+            args.facts, args.max_facts, val_ratio=args.val_ratio, doc_map=doc_map, fam_map=fam_map
+        )
     else:
         print(f"[Info] Optional --facts not found, skipping: {args.facts}", flush=True)
 
     ont_sft: List[Dict[str, Any]] = []
     if ont_path.is_file():
-        ont_sft = build_ifeval_from_ontology(ont_path, args.max_ifeval, args.seed, val_ratio=args.val_ratio)
+        ont_sft = build_ifeval_from_ontology(
+            ont_path, args.max_ifeval, args.seed, val_ratio=args.val_ratio, doc_map=doc_map, fam_map=fam_map
+        )
     else:
         print(f"[Info] Optional --ontology not found, skipping: {ont_path}", flush=True)
 
     all_sft = dyn_sft + ont_sft
+    test_excluded = 0
+    if not args.include_test:
+        filtered_sft = [r for r in all_sft if r.get("split") != "test"]
+        test_excluded = len(all_sft) - len(filtered_sft)
+        all_sft = filtered_sft
     if not all_sft:
         print("[Error] Zero SFT rows generated from inputs; aborting without modifying outputs.", file=sys.stderr, flush=True)
         sys.exit(1)
@@ -613,7 +684,7 @@ def main() -> None:
             staged.append((man_tmp, man_path))
 
         if args.sft_val_out is not None:
-            train_sft = [r for r in all_sft if r.get("split") != "validation"]
+            train_sft = [r for r in all_sft if r.get("split") == "train"]
             val_sft = [r for r in all_sft if r.get("split") == "validation"]
             if not train_sft:
                 raise RuntimeError("No train SFT rows available after split separation.")
@@ -644,7 +715,7 @@ def main() -> None:
 
     print(
         f"Generated BPS reasoning & IFEval: raw_records={len(raw_recs):,}, "
-        f"sft_cot={len(dyn_sft):,}, sft_ifeval={len(ont_sft):,}, total_sft={len(all_sft):,}, "
+        f"sft_cot={len(dyn_sft):,}, sft_ifeval={len(ont_sft):,}, test_excluded={test_excluded:,}, total_sft={len(all_sft):,}, "
         f"splits={split_counts} -> {args.sft_out}",
         flush=True,
     )

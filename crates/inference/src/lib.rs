@@ -1,3 +1,4 @@
+pub mod gguf;
 pub mod kv_cache;
 pub mod pool;
 pub mod quant;
@@ -5,6 +6,10 @@ pub mod quant_decoder;
 pub mod registry;
 pub mod server;
 
+pub use gguf::{
+    load_gguf_bundle, load_gguf_bundle_from_reader, ChatPromptStyle, GgufHeader, GgufModelInfo,
+    GgufTensorInfo, GgufValue,
+};
 pub use kv_cache::{CachedDecoder, KvCache, LayerKvCache};
 pub use quant::{quantization_error, QuantizedLinear, QuantizedMatrixInt8};
 pub use quant_decoder::{QuantizedBlock, QuantizedDecoder};
@@ -401,5 +406,362 @@ mod tests {
         for (a, b) in exp_b.iter().zip(got_b.iter()) {
             assert!((a - b).abs() < 1e-5, "multi-m1 mismatch b: {a} vs {b}");
         }
+    }
+
+    fn f32_to_f16_bits(v: f32) -> u16 {
+        let bits = v.to_bits();
+        let sign = ((bits >> 16) & 0x8000) as u16;
+        let exp = ((bits >> 23) & 0xff) as i32;
+        let mant = bits & 0x7f_ffff;
+        if exp == 0 {
+            return sign;
+        }
+        if exp == 0xff {
+            return sign | 0x7c00 | if mant != 0 { 0x0200 } else { 0 };
+        }
+        let new_exp = exp - 127 + 15;
+        if new_exp >= 31 {
+            return sign | 0x7c00;
+        }
+        if new_exp <= 0 {
+            return sign;
+        }
+        sign | ((new_exp as u16) << 10) | ((mant >> 13) as u16)
+    }
+
+    fn push_gguf_str(buf: &mut Vec<u8>, s: &str) {
+        buf.extend_from_slice(&(s.len() as u64).to_le_bytes());
+        buf.extend_from_slice(s.as_bytes());
+    }
+
+    fn push_gguf_kv_str(buf: &mut Vec<u8>, key: &str, val: &str) {
+        push_gguf_str(buf, key);
+        buf.extend_from_slice(&8u32.to_le_bytes());
+        push_gguf_str(buf, val);
+    }
+
+    fn push_gguf_kv_u32(buf: &mut Vec<u8>, key: &str, val: u32) {
+        push_gguf_str(buf, key);
+        buf.extend_from_slice(&4u32.to_le_bytes());
+        buf.extend_from_slice(&val.to_le_bytes());
+    }
+
+    fn push_gguf_kv_f32(buf: &mut Vec<u8>, key: &str, val: f32) {
+        push_gguf_str(buf, key);
+        buf.extend_from_slice(&6u32.to_le_bytes());
+        buf.extend_from_slice(&val.to_le_bytes());
+    }
+
+    fn push_gguf_kv_str_arr(buf: &mut Vec<u8>, key: &str, items: &[&str]) {
+        push_gguf_str(buf, key);
+        buf.extend_from_slice(&9u32.to_le_bytes());
+        buf.extend_from_slice(&8u32.to_le_bytes());
+        buf.extend_from_slice(&(items.len() as u64).to_le_bytes());
+        for s in items {
+            push_gguf_str(buf, s);
+        }
+    }
+
+    fn push_gguf_kv_i32_arr(buf: &mut Vec<u8>, key: &str, items: &[i32]) {
+        push_gguf_str(buf, key);
+        buf.extend_from_slice(&9u32.to_le_bytes());
+        buf.extend_from_slice(&5u32.to_le_bytes());
+        buf.extend_from_slice(&(items.len() as u64).to_le_bytes());
+        for &v in items {
+            buf.extend_from_slice(&v.to_le_bytes());
+        }
+    }
+
+    #[test]
+    fn test_gguf_block_decoders_and_synthetic_gqa_model() {
+        // 1) Verify F16, BF16, Q8_0, Q4_0, Q4_K, Q6_K row decoders + QuantizedMatrixInt8 parity
+        let f16_bits: Vec<u8> = (0..32)
+            .flat_map(|i| f32_to_f16_bits((i as f32 - 16.0) * 0.25).to_le_bytes())
+            .collect();
+        let q_f16 = QuantizedMatrixInt8::from_gguf_bytes(1, &f16_bits, 32, 1).unwrap();
+        assert_eq!(q_f16.rows, 32);
+        assert_eq!(q_f16.cols, 1);
+
+        let bf16_bits: Vec<u8> = (0..32)
+            .map(|i| (((i as f32 - 10.0) * 0.5).to_bits() >> 16) as u16)
+            .flat_map(|u| u.to_le_bytes())
+            .collect();
+        let mut out32 = vec![0.0_f32; 32];
+        quant::dequantize_ggml_row(30, &bf16_bits, &mut out32).unwrap();
+        assert!((out32[0] + 5.0).abs() < 0.05);
+
+        let mut q8_block = Vec::with_capacity(34);
+        q8_block.extend_from_slice(&f32_to_f16_bits(0.5).to_le_bytes());
+        q8_block.extend((0..32).map(|i| (i - 16) as i8 as u8));
+        quant::dequantize_ggml_row(8, &q8_block, &mut out32).unwrap();
+        assert!((out32[0] + 8.0).abs() < 1e-3);
+        assert!((out32[31] - 7.5).abs() < 1e-3);
+
+        let mut q4_block = vec![0u8; 18];
+        q4_block[..2].copy_from_slice(&f32_to_f16_bits(1.0).to_le_bytes());
+        q4_block[2] = 0x80 | 0x0A; // q0=10-8=2, q1=8-8=0
+        quant::dequantize_ggml_row(2, &q4_block, &mut out32).unwrap();
+        assert!((out32[0] - 2.0).abs() < 1e-3);
+        assert!((out32[16] - 0.0).abs() < 1e-3);
+
+        let mut out256 = vec![0.0_f32; 256];
+        let mut q4k = vec![0u8; 144];
+        q4k[0..2].copy_from_slice(&f32_to_f16_bits(0.5).to_le_bytes());
+        q4k[4] = 1; // scale=1
+        quant::dequantize_ggml_row(12, &q4k, &mut out256).unwrap();
+        assert!(out256.iter().all(|v| v.is_finite()));
+
+        let mut q6k = vec![0u8; 210];
+        q6k[208..210].copy_from_slice(&f32_to_f16_bits(0.25).to_le_bytes());
+        quant::dequantize_ggml_row(14, &q6k, &mut out256).unwrap();
+        assert!(out256.iter().all(|v| v.is_finite()));
+
+        // 2) Build a synthetic GGUF v3 Qwen3-style GQA model (n_heads=4, n_kv_heads=2, head_dim=16)
+        let d_model = 64usize;
+        let n_heads = 4usize;
+        let n_kv_heads = 2usize;
+        let head_dim = 16usize;
+        let ffn_dim = 64usize;
+        let vocab_toks = [
+            "<|endoftext|>",
+            "<|im_start|>",
+            "<|im_end|>",
+            "a",
+            "b",
+            "c",
+            "Ġ",
+            "Ċ",
+            "u",
+            "s",
+            "e",
+            "r",
+            "assistant",
+        ];
+        let vocab_types: Vec<i32> = vocab_toks
+            .iter()
+            .map(|t| if t.starts_with("<|") { 3 } else { 1 })
+            .collect();
+        let vocab_size = vocab_toks.len();
+
+        let mut meta_bytes = Vec::new();
+        push_gguf_kv_str(&mut meta_bytes, "general.architecture", "qwen3");
+        push_gguf_kv_str(&mut meta_bytes, "general.name", "Synth-Qwen3-GQA");
+        push_gguf_kv_u32(&mut meta_bytes, "qwen3.block_count", 1);
+        push_gguf_kv_u32(&mut meta_bytes, "qwen3.embedding_length", d_model as u32);
+        push_gguf_kv_u32(
+            &mut meta_bytes,
+            "qwen3.attention.head_count",
+            n_heads as u32,
+        );
+        push_gguf_kv_u32(
+            &mut meta_bytes,
+            "qwen3.attention.head_count_kv",
+            n_kv_heads as u32,
+        );
+        push_gguf_kv_u32(
+            &mut meta_bytes,
+            "qwen3.attention.key_length",
+            head_dim as u32,
+        );
+        push_gguf_kv_u32(&mut meta_bytes, "qwen3.feed_forward_length", ffn_dim as u32);
+        push_gguf_kv_u32(&mut meta_bytes, "qwen3.context_length", 128);
+        push_gguf_kv_f32(&mut meta_bytes, "qwen3.rope.freq_base", 10000.0);
+        push_gguf_kv_f32(
+            &mut meta_bytes,
+            "qwen3.attention.layer_norm_rms_epsilon",
+            1e-6,
+        );
+        push_gguf_kv_str(&mut meta_bytes, "tokenizer.ggml.model", "gpt2");
+        push_gguf_kv_str(&mut meta_bytes, "tokenizer.ggml.pre", "qwen2");
+        push_gguf_kv_str_arr(&mut meta_bytes, "tokenizer.ggml.tokens", &vocab_toks);
+        push_gguf_kv_i32_arr(&mut meta_bytes, "tokenizer.ggml.token_type", &vocab_types);
+        push_gguf_kv_str_arr(&mut meta_bytes, "tokenizer.ggml.merges", &[]);
+        push_gguf_kv_u32(&mut meta_bytes, "tokenizer.ggml.eos_token_id", 2);
+        let kv_count = 17u64;
+
+        let mut rng = SeededRng::seed_from_u64(777);
+        let mut tensor_specs: Vec<(&str, Vec<u64>, u32, Vec<u8>)> = Vec::new();
+        let add_f32 =
+            |name: &'static str,
+             dims: Vec<u64>,
+             data: Vec<f32>,
+             specs: &mut Vec<(&'static str, Vec<u64>, u32, Vec<u8>)>| {
+                let bytes = data.iter().flat_map(|v| v.to_le_bytes()).collect();
+                specs.push((name, dims, 0, bytes));
+            };
+        let add_f32_rand =
+            |name: &'static str,
+             rows: usize,
+             cols: usize,
+             r: &mut SeededRng,
+             specs: &mut Vec<(&'static str, Vec<u64>, u32, Vec<u8>)>| {
+                let t = Tensor::randn(vec![rows, cols], 0.0, 0.25, r);
+                let bytes = t.data.iter().flat_map(|v| v.to_le_bytes()).collect();
+                specs.push((name, vec![cols as u64, rows as u64], 0u32, bytes));
+            };
+
+        let emb = Tensor::randn(vec![vocab_size, d_model], 0.0, 0.3, &mut rng);
+        add_f32(
+            "token_embd.weight",
+            vec![d_model as u64, vocab_size as u64],
+            emb.data,
+            &mut tensor_specs,
+        );
+        add_f32(
+            "blk.0.attn_norm.weight",
+            vec![d_model as u64],
+            vec![1.0; d_model],
+            &mut tensor_specs,
+        );
+        add_f32_rand(
+            "blk.0.attn_q.weight",
+            n_heads * head_dim,
+            d_model,
+            &mut rng,
+            &mut tensor_specs,
+        );
+        add_f32_rand(
+            "blk.0.attn_k.weight",
+            n_kv_heads * head_dim,
+            d_model,
+            &mut rng,
+            &mut tensor_specs,
+        );
+        add_f32_rand(
+            "blk.0.attn_v.weight",
+            n_kv_heads * head_dim,
+            d_model,
+            &mut rng,
+            &mut tensor_specs,
+        );
+        add_f32_rand(
+            "blk.0.attn_output.weight",
+            d_model,
+            n_heads * head_dim,
+            &mut rng,
+            &mut tensor_specs,
+        );
+        add_f32(
+            "blk.0.attn_q.bias",
+            vec![(n_heads * head_dim) as u64],
+            vec![0.01; n_heads * head_dim],
+            &mut tensor_specs,
+        );
+        add_f32(
+            "blk.0.attn_k.bias",
+            vec![(n_kv_heads * head_dim) as u64],
+            vec![-0.01; n_kv_heads * head_dim],
+            &mut tensor_specs,
+        );
+        add_f32(
+            "blk.0.attn_v.bias",
+            vec![(n_kv_heads * head_dim) as u64],
+            vec![0.02; n_kv_heads * head_dim],
+            &mut tensor_specs,
+        );
+        add_f32(
+            "blk.0.attn_q_norm.weight",
+            vec![head_dim as u64],
+            vec![1.0; head_dim],
+            &mut tensor_specs,
+        );
+        add_f32(
+            "blk.0.attn_k_norm.weight",
+            vec![head_dim as u64],
+            vec![1.0; head_dim],
+            &mut tensor_specs,
+        );
+        add_f32(
+            "blk.0.ffn_norm.weight",
+            vec![d_model as u64],
+            vec![1.0; d_model],
+            &mut tensor_specs,
+        );
+        add_f32_rand(
+            "blk.0.ffn_gate.weight",
+            ffn_dim,
+            d_model,
+            &mut rng,
+            &mut tensor_specs,
+        );
+        add_f32_rand(
+            "blk.0.ffn_up.weight",
+            ffn_dim,
+            d_model,
+            &mut rng,
+            &mut tensor_specs,
+        );
+        add_f32_rand(
+            "blk.0.ffn_down.weight",
+            d_model,
+            ffn_dim,
+            &mut rng,
+            &mut tensor_specs,
+        );
+        add_f32(
+            "output_norm.weight",
+            vec![d_model as u64],
+            vec![1.0; d_model],
+            &mut tensor_specs,
+        );
+        // Omit output.weight to exercise tied embeddings fallback
+
+        let mut gguf = Vec::new();
+        gguf.extend_from_slice(b"GGUF");
+        gguf.extend_from_slice(&3u32.to_le_bytes());
+        gguf.extend_from_slice(&(tensor_specs.len() as u64).to_le_bytes());
+        gguf.extend_from_slice(&kv_count.to_le_bytes());
+        gguf.extend_from_slice(&meta_bytes);
+
+        let mut rel_offset = 0u64;
+        for (name, dims, gtype, data) in &tensor_specs {
+            push_gguf_str(&mut gguf, name);
+            gguf.extend_from_slice(&(dims.len() as u32).to_le_bytes());
+            for &d in dims {
+                gguf.extend_from_slice(&d.to_le_bytes());
+            }
+            gguf.extend_from_slice(&gtype.to_le_bytes());
+            gguf.extend_from_slice(&rel_offset.to_le_bytes());
+            rel_offset += data.len() as u64;
+        }
+        while gguf.len() % 32 != 0 {
+            gguf.push(0);
+        }
+        for (_, _, _, data) in &tensor_specs {
+            gguf.extend_from_slice(data);
+        }
+
+        let mut cursor = std::io::Cursor::new(gguf);
+        let (dec, tok, info) = load_gguf_bundle_from_reader(&mut cursor).unwrap();
+        assert_eq!(info.architecture, "qwen3");
+        assert_eq!(info.chat_style, ChatPromptStyle::ChatMl);
+        assert_eq!(info.n_heads, 4);
+        assert_eq!(info.n_kv_heads, 2);
+        assert!(info.rope_neox);
+
+        // Incremental KV-cache decode vs full prefill parity on GQA + QK-norm + bias + tied lm_head
+        let mut full_cache = dec.new_cache();
+        let full_logits = dec.forward_step(&[1, 3, 4], &mut full_cache).unwrap();
+        let mut inc_cache = dec.new_cache();
+        dec.forward_step(&[1, 3], &mut inc_cache).unwrap();
+        let step_logits = dec.forward_step(&[4], &mut inc_cache).unwrap();
+        let off = 2 * vocab_size;
+        for i in 0..vocab_size {
+            assert!(
+                (full_logits.data[off + i] - step_logits.data[i]).abs() < 1e-4,
+                "GGUF GQA KV parity mismatch at vocab {i}: {} vs {}",
+                full_logits.data[off + i],
+                step_logits.data[i]
+            );
+        }
+
+        let history = vec![allstats_llm::ChatMessage::new(
+            allstats_llm::ChatRole::User,
+            "abc",
+        )];
+        let reply = dec
+            .generate_chat_gguf(&tok, info.chat_style, &history, 6, 0.0, Some(5), &mut rng)
+            .unwrap();
+        assert!(!reply.contains("<|im_end|>"));
     }
 }

@@ -237,6 +237,44 @@ BUILTIN_TRUTHFUL_IFEVAL: List[Dict[str, Any]] = [
         "kind": "list3",
         "q": "Sebutkan tepat 3 contoh indikator ekonomi BPS dalam bentuk list bernomor (1., 2., 3.).",
     },
+    {
+        "kind": "tool_call",
+        "q": "Gunakan tool untuk menghitung pertumbuhan PDB dari 1000 menjadi 1050. Keluarkan hanya pemanggilan tool dalam format `<tool_call>{...}</tool_call>`.",
+        "expected_tool": "calculate_growth",
+    },
+]
+
+BUILTIN_LOGIC_SQL_ID: List[Dict[str, Any]] = [
+    {
+        "q": "Premis 1: Semua unit usaha PT di sektor industri wajib mengisi kuesioner lengkap. Premis 2: Usaha XYZ tidak wajib mengisi kuesioner lengkap. Kesimpulan yang sah secara logika adalah:",
+        "choices": [
+            "Usaha XYZ bukan unit usaha PT di sektor industri",
+            "Semua usaha bukan PT wajib mengisi kuesioner lengkap",
+            "Usaha XYZ pasti berada di sektor perdagangan",
+            "Tidak ada usaha PT di sektor industri",
+        ],
+        "ans": 0,
+    },
+    {
+        "q": "Diketahui inflasi Provinsi A lebih tinggi dari B, sedangkan C lebih rendah dari D, dan D lebih rendah dari B. Provinsi dengan inflasi paling rendah adalah:",
+        "choices": ["Provinsi A", "Provinsi B", "Provinsi C", "Provinsi D"],
+        "ans": 2,
+    },
+    {
+        "q": "Negasi logis dari pernyataan 'Semua kabupaten telah mengirimkan data survei tepat waktu' adalah:",
+        "choices": [
+            "Tidak ada kabupaten yang mengirimkan data tepat waktu",
+            "Ada sekurang-kurangnya satu kabupaten yang tidak mengirimkan data tepat waktu",
+            "Semua provinsi mengirimkan data terlambat",
+            "Sebagian besar kabupaten mengirimkan data tepat waktu",
+        ],
+        "ans": 1,
+    },
+    {
+        "q": "Dalam SQL, fungsi window yang digunakan untuk mengambil nilai baris periode sebelumnya dalam satu partisi (misalnya untuk menghitung pertumbuhan YoY) adalah:",
+        "choices": ["COUNT()", "HAVING()", "LAG()", "COALESCE()"],
+        "ans": 2,
+    },
 ]
 
 
@@ -652,6 +690,18 @@ def validate_truthful_ifeval_item(item: Dict[str, Any], reply: str) -> Tuple[boo
             return False, f"expected_3_items_got_{items}"
         return True, "ok"
 
+    if kind == "tool_call":
+        m = re.search(r"<tool_call>\s*(\{.*?\})\s*</tool_call>", rep, flags=re.DOTALL)
+        if not m:
+            return False, "missing_tool_call_tag"
+        try:
+            obj = json.loads(m.group(1))
+        except json.JSONDecodeError:
+            return False, "invalid_tool_call_json"
+        if not isinstance(obj, dict) or obj.get("tool") != item.get("expected_tool") or not isinstance(obj.get("args"), dict):
+            return False, "tool_call_schema_mismatch"
+        return True, "ok"
+
     return False, f"unknown_kind:{kind}"
 
 
@@ -991,6 +1041,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         ),
         _eval_mc_suite(
             "HellaSwag-ID", "local", BUILTIN_HELLASWAG_ID, True, model, tok, device, use_amp, amp_dtype, args.seed
+        ),
+        _eval_mc_suite(
+            "Logic-SQL-ID", "local", BUILTIN_LOGIC_SQL_ID, False, model, tok, device, use_amp, amp_dtype, args.seed + 7
         ),
         _eval_gsm_suite(
             "GSM8K-Math", "local", BUILTIN_GSM8K_ID, model, tok, is_chat, args.max_new_tokens

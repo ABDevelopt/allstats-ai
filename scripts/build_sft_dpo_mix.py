@@ -117,6 +117,11 @@ def _fmt_decimal(d: Decimal) -> str:
     return s
 
 
+def _fmt_signed_decimal(d: Decimal) -> str:
+    s = _fmt_decimal(d)
+    return f"+{s}" if d > 0 else s
+
+
 def _json_number(d: Decimal) -> Any:
     if d == d.to_integral_value():
         return int(d)
@@ -688,6 +693,7 @@ def _build_local_reasoning_pool(
             pool.append(row_out)
 
     for k in range(1, 21):
+        sp = "validation" if k % 10 == 0 else "train"
         ak = 800 + k * 75
         unemp = 32 + k * 5
         tpt = (Decimal(unemp) / Decimal(ak) * Decimal(100)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
@@ -697,7 +703,7 @@ def _build_local_reasoning_pool(
                 f"Langkah 1: TPT = (Pengangguran / Angkatan Kerja) x 100%.\nLangkah 2: ({unemp} / {ak}) x 100% = {tpt}%.\nKesimpulan: TPT sebesar {tpt}%.",
                 "local_stat_cot_tpt",
                 "reasoning",
-                split="train",
+                split=sp,
             )
         )
         ihk0 = Decimal("110.0") + Decimal(k) * Decimal("1.5")
@@ -710,7 +716,7 @@ def _build_local_reasoning_pool(
                 f"Langkah 1: Selisih IHK = {_fmt_decimal(ihk1)} - {_fmt_decimal(ihk0)} = {_fmt_decimal(diff_ihk)}.\nLangkah 2: Inflasi YoY = ({_fmt_decimal(diff_ihk)} / {_fmt_decimal(ihk0)}) x 100% = {inf}%.\nKesimpulan: Inflasi tahunan sebesar {inf}%.",
                 "local_stat_cot_yoy",
                 "reasoning",
-                split="train",
+                split=sp,
             )
         )
         tot_p = 1_500_000 + k * 120_000
@@ -722,9 +728,116 @@ def _build_local_reasoning_pool(
                 f"Langkah 1: P0 = (Penduduk Miskin / Total Penduduk) x 100%.\nLangkah 2: ({poor_p} / {tot_p}) x 100% = {p0}%.\nKesimpulan: P0 adalah {p0}%.",
                 "local_stat_cot_p0",
                 "reasoning",
-                split="train",
+                split=sp,
             )
         )
+
+    # Indonesian general math, algebra, descriptive statistics & non-numeric logical deduction.
+    gen_rng = random.Random(202601)
+    for idx in range(420):
+        sp = "validation" if idx % 10 == 0 else "train"
+        # 1) Two-stage percentage change & weighted average
+        base = gen_rng.randint(80, 950) * 1000
+        p1 = gen_rng.randint(5, 30)
+        p2 = gen_rng.randint(4, 25)
+        after1 = Decimal(base) * (Decimal(100 + p1) / Decimal(100))
+        after2 = (after1 * (Decimal(100 - p2) / Decimal(100))).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+        net_pct = (((after2 - Decimal(base)) / Decimal(base)) * Decimal(100)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+        pool.append(
+            _make_sft(
+                f"Harga sebuah komoditas awalnya Rp{base:,}, lalu naik {p1}% pada triwulan I dan turun {p2}% pada triwulan II. Berapa harga akhir dan perubahan bersihnya (%)",
+                f"Langkah 1: Harga setelah naik {p1}% = {base:,} x {1 + p1 / 100:.2f} = Rp{_fmt_decimal(after1)}.\n"
+                f"Langkah 2: Harga setelah turun {p2}% = {_fmt_decimal(after1)} x {1 - p2 / 100:.2f} = Rp{_fmt_decimal(after2)}.\n"
+                f"Langkah 3: Perubahan bersih = (({_fmt_decimal(after2)} - {base:,}) / {base:,}) x 100% = {_fmt_signed_decimal(net_pct)}%.\n"
+                f"Jawaban akhir: Rp{_fmt_decimal(after2)} ({_fmt_signed_decimal(net_pct)}%).",
+                "local_math_id_pct",
+                "reasoning",
+                split=sp,
+            )
+        )
+
+        # 2) Linear system (2 equations in Indonesian)
+        x_val = gen_rng.randint(3, 25) * 1000
+        y_val = gen_rng.randint(4, 30) * 1000
+        a1, b1 = gen_rng.randint(2, 6), gen_rng.randint(1, 5)
+        c1 = a1 * x_val + b1 * y_val
+        diff_xy = x_val - y_val
+        pool.append(
+            _make_sft(
+                f"Diketahui total biaya {a1} unit barang A dan {b1} unit barang B adalah Rp{c1:,}. "
+                f"Jika harga 1 unit barang A berselisih Rp{diff_xy:,} terhadap barang B (A = B + {diff_xy:,}), tentukan harga barang B dan barang A.",
+                f"Langkah 1: Substitusi A = B + ({diff_xy}) ke persamaan {a1}A + {b1}B = {c1}.\n"
+                f"Langkah 2: {a1}(B + ({diff_xy})) + {b1}B = {c1} -> {a1 + b1}B = {c1 - a1 * diff_xy}.\n"
+                f"Langkah 3: B = {c1 - a1 * diff_xy} / {a1 + b1} = {y_val:,}, sehingga A = {y_val:,} + ({diff_xy}) = {x_val:,}.\n"
+                f"Jawaban akhir: Harga A = Rp{x_val:,}, Harga B = Rp{y_val:,}.",
+                "local_math_id_algebra",
+                "reasoning",
+                split=sp,
+            )
+        )
+
+        # 3) Sample mean, median, variance & probability
+        nums = sorted([gen_rng.randint(10, 95) for _ in range(5)])
+        s_nums = sum(nums)
+        mean_d = (Decimal(s_nums) / Decimal(5)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+        med_v = nums[2]
+        sq_diffs = [((Decimal(v) - mean_d) ** 2) for v in nums]
+        var_d = (sum(sq_diffs, Decimal(0)) / Decimal(4)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+        pool.append(
+            _make_sft(
+                f"Diberikan data sampel berikut: {nums}. Hitung rata-rata (mean), median, dan varians sampelnya langkah demi langkah.",
+                f"Langkah 1: Data sudah terurut: {nums} (n = 5).\n"
+                f"Langkah 2: Mean = ({' + '.join(map(str, nums))}) / 5 = {s_nums} / 5 = {_fmt_decimal(mean_d)}.\n"
+                f"Langkah 3: Median (nilai posisi ke-3 dari 5 data terurut) = {med_v}.\n"
+                f"Langkah 4: Varians sampel s^2 = jumlah kuadrat selisih terhadap mean dibagi (n - 1 = 4) = {_fmt_decimal(var_d)}.",
+                "local_math_id_stats",
+                "reasoning",
+                split=sp,
+            )
+        )
+
+    # Indonesian non-numeric logic: syllogism, modus tollens, quantifier negation, analytical ordering.
+    logic_cities = ["Aceh", "Riau", "Jambi", "Lampung", "Banten", "Bali", "Maluku", "Papua"]
+    logic_sectors = ["Pertanian", "Industri", "Perdagangan", "Konstruksi", "Transportasi", "Pariwisata"]
+    for idx in range(240):
+        sp = "validation" if idx % 10 == 0 else "train"
+        w = gen_rng.sample(logic_cities, 4)
+        s_name = logic_sectors[idx % len(logic_sectors)]
+        kind = idx % 3
+        if kind == 0:
+            q = (
+                f"Premis 1: Semua unit usaha berbadan hukum PT di sektor {s_name} wajib mengisi kuesioner lengkap di {w[0]}.\n"
+                f"Premis 2: Koperasi Karya Mandiri tidak wajib mengisi kuesioner lengkap di {w[0]}.\n"
+                "Apa kesimpulan logis yang sah? Jelaskan aturan penarikan kesimpulannya."
+            )
+            a = (
+                f"Aturan: Modus Tollens (Jika P -> Q, dan ~Q, maka ~P).\n"
+                f"Karena semua PT sektor {s_name} di {w[0]} wajib mengisi kuesioner lengkap, sedangkan Koperasi Karya Mandiri tidak wajib, "
+                f"kesimpulan yang sah adalah Koperasi Karya Mandiri bukan unit usaha berbadan hukum PT di sektor {s_name} di {w[0]}."
+            )
+        elif kind == 1:
+            q = (
+                f"Diketahui data laju pertumbuhan ekonomi empat provinsi: {w[0]} lebih tinggi dari {w[1]}; "
+                f"{w[2]} lebih rendah dari {w[3]}; dan {w[3]} sama dengan atau lebih rendah dari {w[1]}. "
+                "Urutkan keempat provinsi dari pertumbuhan tertinggi ke terendah dan tentukan mana yang paling rendah."
+            )
+            a = (
+                f"Langkah deduksi:\n"
+                f"1. Dari pernyataan pertama: {w[0]} > {w[1]}.\n"
+                f"2. Dari pernyataan ketiga: {w[1]} >= {w[3]}.\n"
+                f"3. Dari pernyataan kedua: {w[3]} > {w[2]}.\n"
+                f"Urutan tertinggi ke terendah: {w[0]} > {w[1]} >= {w[3]} > {w[2]}. Provinsi dengan pertumbuhan paling rendah adalah {w[2]}."
+            )
+        else:
+            q = (
+                f"Tentukan negasi logis yang tepat untuk pernyataan berikut: "
+                f"'Semua responden survei di {w[0]} melaporkan omzet sektor {s_name} dalam satuan ribuan rupiah.'"
+            )
+            a = (
+                f"Negasi dari pernyataan kuantor universal ('Semua X adalah Y') adalah kuantor eksistensial ('Ada sekurang-kurangnya satu X yang bukan Y').\n"
+                f"Jadi negasi yang benar adalah: 'Ada sekurang-kurangnya satu responden survei di {w[0]} yang tidak melaporkan omzet sektor {s_name} dalam satuan ribuan rupiah.'"
+            )
+        pool.append(_make_sft(q, a, "local_logic_id", "reasoning", split=sp))
     return pool
 
 
@@ -740,11 +853,135 @@ def _build_local_instruction_pool() -> List[Dict[str, Any]]:
          '["Pertumbuhan Ekonomi (PDB/PDRB)", "Inflasi (IHK)", "Tingkat Pengangguran Terbuka (TPT)"]'),
         ("Ubah kalimat pasif berikut menjadi aktif: 'Publikasi statistik daerah dirilis oleh BPS setiap tahun.'",
          "BPS merilis publikasi statistik daerah setiap tahun."),
+        ("Ringkas poin berikut dalam 1 kalimat padat: inflasi bulanan Indonesia dipantau oleh BPS dari survei harga eceran di berbagai kota IHK dan dihitung perubahannya setiap awal bulan.",
+         "BPS memantau dan merilis perkembangan inflasi Indonesia setiap awal bulan berdasarkan survei harga eceran pada kota-kota Indeks Harga Konsumen (IHK)."),
+        ("Buat tabel Markdown perbandingan ringkas antara Sensus Penduduk dan Sensus Ekonomi (aspek objek dan siklus pelaksanaan).",
+         "| Aspek | Sensus Penduduk (SP) | Sensus Ekonomi (SE) |\n|---|---|---|\n| Objek utama | Penduduk dan karakteristik demografi/sosial | Seluruh unit usaha/perusahaan non-pertanian |\n| Siklus | 10 tahun sekali (tahun berakhiran 0) | 10 tahun sekali (tahun berakhiran 6) |"),
+        ("Klasifikasikan pertanyaan berikut ke salah satu kategori (`konsep_bps`, `perhitungan`, `pemrograman`): 'Bagaimana cara menghitung simpangan baku sampel di Python?' Keluarkan hanya nama kategorinya.",
+         "pemrograman"),
+        ("Jika seorang pengguna menanyakan angka kemiskinan resmi BPS untuk tahun 2040, bagaimana sikap asisten yang benar?",
+         "Asisten harus jujur menyatakan bahwa data resmi tahun 2040 belum tersedia/belum dirilis sehingga tidak boleh mengarang angka proyeksi seolah-olah fakta aktual."),
+        ("Jelaskan perbedaan data nominal (harga berlaku) dan data riil (harga konstan) dalam ekonomi.",
+         "Data harga berlaku (nominal) mencerminkan nilai pada tahun berjalan yang masih dipengaruhi inflasi, sedangkan data harga konstan (riil) dinilai memakai harga tahun dasar tertentu sehingga mencerminkan perubahan volume output sebenarnya."),
+        ("Susun email singkat dan sopan dalam Bahasa Indonesia untuk mengundang rapat koordinasi pembahasan metadata statistik sektoral besok pukul 09.00 WIB.",
+         "Subjek: Undangan Rapat Koordinasi Pembahasan Metadata Statistik Sektoral\n\nYth. Bapak/Ibu Tim Terkait,\n\nDengan hormat, kami mengundang Bapak/Ibu untuk menghadiri rapat koordinasi pembahasan penyelarasan metadata statistik sektoral yang akan dilaksanakan besok pukul 09.00 WIB. Mohon kesiapan bahan klasifikasi dan definisi indikator dari masing-masing unit kerja.\n\nTerima kasih atas perhatian dan kerja samanya."),
     ]
-    return [_make_sft(q, a, "local_instruction_id", "instruction", split="train") for q, a in items]
+    pool = [
+        _make_sft(q, a, "local_instruction_id", "instruction", split=("validation" if i == 9 or i == 5 else "train"))
+        for i, (q, a) in enumerate(items)
+    ]
+
+    # Indonesian multi-turn general & analytical conversations + abstention & format adherence.
+    conv_rng = random.Random(202602)
+    topics = [
+        ("inflasi IHK", "Inflasi IHK mengukur persentase kenaikan Indeks Harga Konsumen yang mencerminkan perubahan harga rata-rata barang dan jasa konsumsi rumah tangga.", "Jika IHK bulan lalu 110 dan bulan ini 112,2, maka inflasinya ((112,2 - 110) / 110) x 100% = 2,00%."),
+        ("PDRB harga konstan", "PDRB atas dasar harga konstan (ADHK) mengukur nilai tambah bruto ekonomi menggunakan harga tahun dasar tetap untuk melihat pertumbuhan riil.", "Untuk menghitung laju pertumbuhan QoQ, bandingkan ADHK triwulan berjalan dengan ADHK triwulan sebelumnya, bukan dengan triwulan tahun lalu (YoY)."),
+        ("korelasi Pearson vs kausalitas", "Korelasi Pearson mengukur kekuatan dan arah hubungan linear antara dua variabel numerik pada rentang -1 hingga +1.", "Nilai r = 0,85 menunjukkan hubungan linear positif kuat, namun korelasi saja belum membuktikan hubungan sebab-akibat tanpa desain uji kausal atau kontrol variabel perancu."),
+        ("sampling acak berlapis", "Stratified random sampling membagi populasi ke dalam strata homogen sebelum menarik sampel acak dari tiap strata agar keterwakilan subkelompok terjamin.", "Cara ini umumnya menekan varians penduga lebih baik daripada sampling acak sederhana apabila variasi antar-strata cukup besar."),
+        ("normalisasi min-max dan z-score", "Min-max scaling memetakan nilai ke rentang [0, 1], sedangkan z-score menstandarkan rata-rata menjadi 0 dan simpangan baku menjadi 1.", "Z-score lebih aman ketika data mengandung outlier karena min-max akan menyempitkan seluruh nilai normal jika ada satu angka ekstrem."),
+        ("indeks Gini", "Rasio Gini mengukur ketimpangan distribusi pengeluaran atau pendapatan pada skala 0 (pemerataan sempurna) sampai 1 (ketimpangan sempurna).", "Jika koefisien Gini turun dari 0,388 menjadi 0,379, artinya ketimpangan pengeluaran sedikit membaik menuju lebih merata."),
+    ]
+    for i in range(60):
+        t_name, def_ans, follow_ans = topics[i % len(topics)]
+        sp = "validation" if i % 10 == 0 else "train"
+        year_fut = 2033 + (i % 7)
+        pool.append(
+            {
+                "messages": [
+                    {"role": "system", "content": SYSTEM_BPS},
+                    {"role": "user", "content": f"Tolong jelaskan konsep {t_name} secara ringkas."},
+                    {"role": "assistant", "content": def_ans},
+                    {"role": "user", "content": f"Bagaimana interpretasi atau contoh penerapannya? (kasus #{i + 1})"},
+                    {"role": "assistant", "content": follow_ans},
+                    {"role": "user", "content": f"Berapa nilai aktual resmi nasional untuk {t_name} pada tahun {year_fut}?"},
+                    {"role": "assistant", "content": f"Maaf, data aktual resmi untuk tahun {year_fut} belum tersedia/belum dirilis sehingga saya tidak dapat menyebutkan angkanya."},
+                ],
+                "source": "local_multiturn_id",
+                "category": "instruction",
+                "lang": "id",
+                "split": sp,
+            }
+        )
+
+    # 7-tool calling SFT dialogues matching crates/llm/src/tools.rs (alternating user/assistant turns).
+    tool_scenarios = [
+        (
+            "Cari definisi resmi Tingkat Pengangguran Terbuka (TPT) dari katalog metadata BPS.",
+            "search_statistics",
+            {"query": "Tingkat Pengangguran Terbuka", "scheme": "sirusa", "top_k": 3},
+            '{"ok": true, "summary": "Ditemukan 1 rujukan resmi (teratas: [sirusa_tpt_01]).", "text": "TPT adalah persentase jumlah pengangguran terhadap jumlah angkatan kerja."}',
+            "Berdasarkan metadata resmi BPS, Tingkat Pengangguran Terbuka (TPT) adalah persentase jumlah pengangguran terhadap jumlah angkatan kerja. [sirusa_tpt_01]",
+        ),
+        (
+            "Ambil rincian indikator Indeks Pembangunan Manusia pada basis data statistik.",
+            "get_indicator",
+            {"query": "Indeks Pembangunan Manusia", "top_k": 3},
+            '{"ok": true, "summary": "Ditemukan 1 indikator [bps_indikator_ipm].", "text": "IPM mengukur umur panjang & hidup sehat, pengetahuan, serta standar hidup layak."}',
+            "Indikator Indeks Pembangunan Manusia (IPM) mengukur capaian kualitas hidup dari tiga dimensi: kesehatan, pendidikan, dan standar hidup layak. [bps_indikator_ipm]",
+        ),
+        (
+            "Apa kode klasifikasi KBLI 2025 untuk pertanian jagung?",
+            "get_classification",
+            {"query": "pertanian jagung", "scheme": "kbli2025", "top_k": 3},
+            '{"ok": true, "summary": "Ditemukan klasifikasi [kbli2025_01111].", "code": "01111", "text": "Pertanian Jagung"}',
+            "Menurut klasifikasi KBLI 2025, Pertanian Jagung tercatat pada kode `01111`. [kbli2025_01111]",
+        ),
+        (
+            "Hitung pertumbuhan PDB dari 1200 miliar menjadi 1266 miliar dalam 1 periode menggunakan tool.",
+            "calculate_growth",
+            {"previous": 1200.0, "current": 1266.0, "unit": "miliar"},
+            '{"ok": true, "abs_change": 66.0, "pct_growth": 5.5}',
+            "Hasil perhitungan tool menunjukkan pertumbuhan absolut +66 miliar dengan laju pertumbuhan +5,5%.",
+        ),
+        (
+            "Hitung berapa persen porsi 45 dari total 300 menggunakan tool persentase.",
+            "calculate_percentage",
+            {"part": 45.0, "total": 300.0, "label": "pangsa_sektor"},
+            '{"ok": true, "ratio": 0.15, "percentage": 15.0}',
+            "Rasio pangsa sektor adalah 0,15 atau sebesar 15,0%.",
+        ),
+        (
+            "Jalankan uji statistik deskriptif untuk deret angka [10, 12, 15, 18, 20].",
+            "statistical_test",
+            {"values": [10.0, 12.0, 15.0, 18.0, 20.0]},
+            '{"ok": true, "n": 5, "mean": 15.0, "median": 15.0, "sample_std": 4.1231}',
+            "Dari 5 pengamatan tersebut diperoleh rata-rata (mean) = 15,00, median = 15,00, dan simpangan baku sampel = 4,1231.",
+        ),
+        (
+            "Susun laporan singkat berbasis bukti mengenai perkembangan Inflasi IHK.",
+            "generate_report",
+            {"topic": "Inflasi IHK"},
+            '{"ok": true, "summary": "### Ringkasan Statistik: Inflasi IHK\\n- [bps_brs_ihk_01]: IHK mengukur perubahan harga konsumen."}',
+            "### Ringkasan Statistik: Inflasi IHK\n- IHK mengukur perubahan harga barang dan jasa konsumsi rumah tangga sebagai dasar perhitungan inflasi. [bps_brs_ihk_01]",
+        ),
+    ]
+    for r_i in range(4):
+        for s_i, (u_q, t_name, t_args, t_res, final_a) in enumerate(tool_scenarios):
+            sp = "validation" if r_i == 3 and s_i % 2 == 0 else "train"
+            suffix = "" if r_i == 0 else f" (permintaan #{r_i + 1})"
+            call_json = json.dumps({"tool": t_name, "args": t_args}, ensure_ascii=False)
+            pool.append(
+                {
+                    "messages": [
+                        {"role": "system", "content": SYSTEM_BPS},
+                        {"role": "user", "content": f"{u_q}{suffix}"},
+                        {"role": "assistant", "content": f"<tool_call>{call_json}</tool_call>"},
+                        {"role": "user", "content": f"<tool_result>{t_res}</tool_result>"},
+                        {"role": "assistant", "content": final_a},
+                    ],
+                    "source": "local_tool_calling_id",
+                    "category": "instruction",
+                    "lang": "id",
+                    "split": sp,
+                }
+            )
+    return pool
 
 
-def _build_local_code_pool(facts_rows: Optional[List[Dict[str, Any]]] = None) -> List[Dict[str, Any]]:
+def _build_local_code_pool(
+    facts_rows: Optional[List[Dict[str, Any]]] = None,
+    split_tag: str = "train",
+) -> List[Dict[str, Any]]:
     items = [
         ("Tulis fungsi Python untuk menghitung laju inflasi Year-on-Year dari IHK bulan berjalan dan IHK tahun lalu, lengkap dengan penjagaan pembagian nol.",
          "```python\ndef hitung_inflasi_yoy(ihk_sekarang: float, ihk_tahun_lalu: float) -> float:\n"
@@ -779,12 +1016,98 @@ def _build_local_code_pool(facts_rows: Optional[List[Dict[str, Any]]] = None) ->
          "```python\nimport json\nfrom pathlib import Path\n\ndef baca_jsonl(path: str) -> list[dict]:\n"
          "    rows = []\n    with Path(path).open('r', encoding='utf-8') as f:\n"
          "        for line in f:\n            s = line.strip()\n            if s:\n                rows.append(json.loads(s))\n    return rows\n```"),
+        ("Tulis query SQL memakai CTE dan window function LAG untuk menghitung pertumbuhan tahunan nilai indikator per wilayah.",
+         "```sql\nWITH seri AS (\n    SELECT wilayah, tahun, nilai,\n           LAG(nilai) OVER (PARTITION BY wilayah ORDER BY tahun) AS nilai_lalu\n"
+         "    FROM indikator_tahunan\n)\nSELECT wilayah, tahun, nilai,\n"
+         "       ROUND(((nilai - nilai_lalu) / NULLIF(nilai_lalu, 0)) * 100.0, 2) AS yoy_persen\n"
+         "FROM seri\nORDER BY wilayah, tahun;\n```"),
+        ("Tulis fungsi Rust untuk menghitung mean dan median slice f64 secara aman.",
+         "```rust\npub fn mean_and_median(vals: &[f64]) -> Option<(f64, f64)> {\n"
+         "    if vals.is_empty() { return None; }\n"
+         "    let mean = vals.iter().sum::<f64>() / (vals.len() as f64);\n"
+         "    let mut sorted = vals.to_vec();\n"
+         "    sorted.sort_by(|a, b| a.total_cmp(b));\n"
+         "    let m = sorted.len();\n"
+         "    let med = if m % 2 == 1 { sorted[m / 2] } else { 0.5 * (sorted[m / 2 - 1] + sorted[m / 2]) };\n"
+         "    Some((mean, med))\n}\n```"),
+        ("Tulis fungsi Python untuk perkalian dua matriks A dan B beserta validasi dimensinya.",
+         "```python\ndef kali_matriks(a: list[list[float]], b: list[list[float]]) -> list[list[float]]:\n"
+         "    if not a or not b or len(a[0]) != len(b):\n"
+         "        raise ValueError('Dimensi matriks tidak kompatibel')\n"
+         "    n_rows, n_inner, n_cols = len(a), len(b), len(b[0])\n"
+         "    return [[sum(a[i][k] * b[k][j] for k in range(n_inner)) for j in range(n_cols)] for i in range(n_rows)]\n```"),
+        ("Tulis perintah Bash/awk untuk menghitung jumlah baris dan rata-rata kolom ke-3 pada file CSV bertanda koma (skip header).",
+         "```bash\nawk -F',' 'NR > 1 && $3 != \"\" { sum += $3; cnt++ } END { printf \"n=%d avg=%.4f\\n\", cnt, (cnt ? sum/cnt : 0) }' data.csv\n```"),
     ]
-    pool = [_make_sft(q, a, "local_code_stat", "code", system_text=SYSTEM_CODE, split="train") for q, a in items]
+    pool = [
+        _make_sft(
+            q,
+            a,
+            "local_code_stat",
+            "code",
+            system_text=SYSTEM_CODE,
+            split=("validation" if i in (8, 10) else "train"),
+        )
+        for i, (q, a) in enumerate(items)
+    ]
+
+    # Parameterized multi-language coding drills (Python, SQL aggregations/JOIN/RANK, Rust iterators) split 90/10.
+    code_rng = random.Random(202603)
+    tbls = [
+        ("penduduk_kab", "kode_kab", "jumlah_jiwa"),
+        ("pdrb_sektor", "kode_sektor", "nilai_adhk"),
+        ("survei_usaha", "kbli_2digit", "omzet_ribu"),
+        ("ekspor_komoditas", "kode_hs", "nilai_fob_usd"),
+    ]
+    for idx in range(200):
+        sp = "validation" if idx % 10 == 0 else "train"
+        tbl, key_col, val_col = tbls[idx % len(tbls)]
+        yr = 2021 + (idx % 5)
+        top_n = 3 + (idx % 5)
+        mod = idx % 3
+        if mod == 0:
+            q = (
+                f"Tulis query SQL untuk mengambil {top_n} `{key_col}` dengan total `{val_col}` tertinggi "
+                f"pada tabel `{tbl}` untuk tahun {yr}, dan hanya tampilkan grup dengan total > 0."
+            )
+            a = (
+                f"```sql\nSELECT {key_col}, SUM({val_col}) AS total_{val_col}\n"
+                f"FROM {tbl}\nWHERE tahun = {yr}\nGROUP BY {key_col}\n"
+                f"HAVING SUM({val_col}) > 0\nORDER BY total_{val_col} DESC\nLIMIT {top_n};\n```"
+            )
+        elif mod == 1:
+            q = (
+                f"Tulis fungsi Python `agregasi_{key_col}(rows)` untuk menjumlahkan `{val_col}` per `{key_col}` "
+                f"dari list dict pada tahun {yr} lalu mengembalikan {top_n} entri terbesar."
+            )
+            a = (
+                f"```python\nfrom collections import defaultdict\n\n"
+                f"def agregasi_{key_col}(rows: list[dict]) -> list[tuple[str, float]]:\n"
+                f"    totals: dict[str, float] = defaultdict(float)\n"
+                f"    for r in rows:\n"
+                f"        if r.get('tahun') == {yr} and r.get('{key_col}') is not None:\n"
+                f"            totals[str(r['{key_col}'])] += float(r.get('{val_col}', 0.0))\n"
+                f"    return sorted(totals.items(), key=lambda kv: kv[1], reverse=True)[:{top_n}]\n```"
+            )
+        else:
+            q = (
+                f"Tulis fungsi Rust untuk menghitung jumlah dan persentase nilai valid > 0.0 pada slice `&[f64]` "
+                f"untuk metrik `{val_col}` (kasus {idx + 1})."
+            )
+            a = (
+                f"```rust\npub fn positif_share_{tbl}(xs: &[f64]) -> (usize, f64) {{\n"
+                f"    if xs.is_empty() {{ return (0, 0.0); }}\n"
+                f"    let pos = xs.iter().filter(|&&v| v.is_finite() && v > 0.0).count();\n"
+                f"    let pct = (pos as f64 / xs.len() as f64) * 100.0;\n"
+                f"    (pos, pct)\n}}\n```"
+            )
+        pool.append(_make_sft(q, a, "local_code_multilang_id", "code", system_text=SYSTEM_CODE, split=sp))
+
     for idx, f in enumerate((facts_rows or [])[:1500]):
         fc = _extract_fact_context(f)
         if not fc or len(fc["dec_pts"]) < 2:
             continue
+        f_sp = _norm_split_label(f.get("split")) or split_tag
         vals = [float(v) for _, v in fc["dec_pts"]]
         periods = [p for p, _ in fc["dec_pts"]]
         if idx % 2 == 0:
@@ -804,7 +1127,7 @@ def _build_local_code_pool(facts_rows: Optional[List[Dict[str, Any]]] = None) ->
                     system_text=SYSTEM_CODE,
                     source_document_id=fc["source_document_id"],
                     family_id=fc["family_id"],
-                    split="train",
+                    split=f_sp,
                 )
             )
         else:
@@ -824,7 +1147,7 @@ def _build_local_code_pool(facts_rows: Optional[List[Dict[str, Any]]] = None) ->
                     system_text=SYSTEM_CODE,
                     source_document_id=fc["source_document_id"],
                     family_id=fc["family_id"],
-                    split="train",
+                    split=f_sp,
                 )
             )
     return pool
@@ -906,13 +1229,27 @@ def _load_hf_sft_sources(
             prompt = f"{q}\n{inp}".strip() if inp else q
             code.append(_make_sft(prompt, a, "python-codes-25k", "code", lang="en", system_text=SYSTEM_CODE, split="train"))
 
-    for ex in _iter_ds("iamtarun/python_code_instructions_18k_alpaca", None, "train", max(500, need_code // 3)):
+    for ex in _iter_ds("iamtarun/python_code_instructions_18k_alpaca", None, "train", max(500, need_code // 4)):
         q = str(ex.get("instruction") or "").strip()
         inp = str(ex.get("input") or "").strip()
         a = str(ex.get("output") or "").strip()
         if q and a:
             prompt = f"{q}\n\n{inp}" if inp else q
             code.append(_make_sft(prompt, a, "python-code-18k", "code", lang="en", system_text=SYSTEM_CODE, split="train"))
+
+    for ex in _iter_ds("gretelai/synthetic_text_to_sql", None, "train", max(500, need_code // 4)):
+        q = str(ex.get("sql_prompt") or "").strip()
+        ctx = str(ex.get("sql_context") or "").strip()
+        sql = str(ex.get("sql") or "").strip()
+        if q and sql:
+            prompt = f"{q}\n\nSchema:\n{ctx}" if ctx else q
+            code.append(_make_sft(prompt, f"```sql\n{sql}\n```", "synthetic-text-to-sql", "code", lang="en", system_text=SYSTEM_CODE, split="train"))
+
+    for ex in _iter_ds("ise-uiuc/Magicoder-Evol-Instruct-110K", None, "train", max(500, need_code // 4)):
+        q = str(ex.get("instruction") or "").strip()
+        a = str(ex.get("response") or "").strip()
+        if q and a:
+            code.append(_make_sft(q, a, "Magicoder-Evol-110K", "code", lang="en", system_text=SYSTEM_CODE, split="train"))
 
     return reasoning, instruction, code
 
@@ -1118,6 +1455,58 @@ def _build_bps_dpo_pool(
             )
 
     rng.shuffle(pairs)
+    return pairs
+
+
+def _build_local_dpo_non_bps_pool(seed: int = 42) -> List[Dict[str, Any]]:
+    """Builds Indonesian preference pairs for math, logic, SQL/Python coding, and tool-calling."""
+    pairs: List[Dict[str, Any]] = []
+    rng = random.Random(seed + 901)
+    tbl_names = ["ketenagakerjaan", "penduduk_miskin", "inflasi_kota", "pdrb_provinsi", "survei_usaha"]
+    for idx in range(180):
+        sp = "validation" if idx % 5 == 0 else "train"
+        mode = idx % 4
+        if mode == 0:
+            v1 = rng.randint(100, 400) + (idx % 7)
+            pct = rng.randint(10, 40)
+            v2 = Decimal(v1) * (Decimal(100 + pct) / Decimal(100))
+            wrong = v2 + Decimal(rng.randint(8, 25))
+            q = f"Nilai produksi naik {pct}% dari {v1} unit pada kasus #{idx + 1}. Berapa nilai akhirnya?"
+            ch = f"Langkah 1: Kenaikan = {pct}% x {v1} = {_fmt_decimal(v2 - Decimal(v1))}.\nLangkah 2: Nilai akhir = {v1} + {_fmt_decimal(v2 - Decimal(v1))} = {_fmt_decimal(v2)} unit."
+            rj = f"Nilai akhirnya adalah {_fmt_decimal(wrong)} unit."
+            src = "local_dpo_math_id"
+        elif mode == 1:
+            cities = ["Aceh", "Bali", "Riau", "Papua", "Banten", "Lampung", "Jambi"]
+            rng.shuffle(cities)
+            q = f"Semua daerah berstatus A di {cities[0]} wajib lapor triwulanan (uji #{idx + 1}). Unit X tidak wajib lapor triwulanan. Kesimpulannya?"
+            ch = f"Dengan Modus Tollens, karena Unit X tidak wajib lapor triwulanan, maka Unit X bukan daerah berstatus A di {cities[0]}."
+            rj = f"Kesimpulannya Unit X pasti berada di luar Indonesia atau berada di {cities[1]} pada sektor industri."
+            src = "local_dpo_logic_id"
+        elif mode == 2:
+            yr = 2019 + (idx % 7)
+            tbl = tbl_names[idx % len(tbl_names)]
+            q = f"Tulis query SQL menghitung rata-rata nilai pada tabel `{tbl}` per provinsi untuk tahun {yr} diurutkan dari yang tertinggi (#{idx + 1})."
+            ch = f"```sql\nSELECT kode_prov, ROUND(AVG(nilai), 2) AS rata_nilai\nFROM {tbl}\nWHERE tahun = {yr}\nGROUP BY kode_prov\nORDER BY rata_nilai DESC;\n```"
+            rj = f"```sql\nSELECT * FROM {tbl} WHERE tahun = {yr};\n```"
+            src = "local_dpo_sql_id"
+        else:
+            prev = 190 + (idx % 13) * 5
+            cur = prev + 10 + (idx % 17)
+            q = f"Gunakan tool untuk menghitung pertumbuhan ekonomi dari {prev} ke {cur} (#{idx + 1})."
+            ch = f'<tool_call>{{"tool": "calculate_growth", "args": {{"previous": {float(prev)}, "current": {float(cur)}, "unit": "indeks"}}}}</tool_call>'
+            rj = f"Pertumbuhan ekonomi dari {prev} ke {cur} mungkin sekitar 15% atau 20% tergantung sektor dominannya."
+            src = "local_dpo_tool_id"
+        pairs.append(
+            {
+                "prompt_messages": [{"role": "system", "content": SYSTEM_BPS}, {"role": "user", "content": q}],
+                "chosen": ch,
+                "rejected": rj,
+                "source": src,
+                "category": "general_dpo",
+                "lang": "id",
+                "split": sp,
+            }
+        )
     return pairs
 
 
@@ -1380,6 +1769,31 @@ def build_mixes(args: argparse.Namespace) -> Dict[str, Any]:
     raw_reason_val_in = _read_jsonl(reasoning_val_path) if reasoning_val_path else []
     raw_facts_val_in = _read_jsonl(facts_val_path) if facts_val_path else []
 
+    # Load sibling test.jsonl if present so raw_facts / raw_reason without split tags never leak test docs.
+    test_cand_paths = [bps_path.with_name("test.jsonl")]
+    if bps_val_path is not None:
+        test_cand_paths.append(bps_val_path.with_name("test.jsonl"))
+    raw_bps_test_in: List[Dict[str, Any]] = []
+    for tp in test_cand_paths:
+        if tp.is_file():
+            raw_bps_test_in.extend(_read_jsonl(tp))
+            break
+
+    canonical_doc_split: Dict[str, Tuple[str, str]] = {}
+    canonical_fam_split: Dict[str, str] = {}
+    for sp_lbl, rows_src in (
+        ("train", raw_bps_in),
+        ("validation", raw_bps_val_in),
+        ("test", raw_bps_test_in),
+    ):
+        for r in rows_src:
+            did = str(r.get("document_id") or r.get("source_document_id") or "").strip()
+            fid = str(r.get("family_id") or "").strip()
+            if did:
+                canonical_doc_split[did] = (sp_lbl, fid)
+            if fid and fid not in canonical_fam_split:
+                canonical_fam_split[fid] = sp_lbl
+
     # Separate any rows explicitly tagged with split="validation" vs split="train".
     bps_train_rows: List[Dict[str, Any]] = []
     bps_val_rows: List[Dict[str, Any]] = [r for r in raw_bps_val_in if _norm_split_label(r.get("split")) != "train"]
@@ -1390,10 +1804,25 @@ def build_mixes(args: argparse.Namespace) -> Dict[str, Any]:
         elif sp != "test":
             bps_train_rows.append(r)
 
+    def _resolve_row_split(r: Dict[str, Any]) -> str:
+        sp = _norm_split_label(r.get("split"))
+        if sp:
+            return sp
+        did = str(r.get("source_document_id") or r.get("document_id") or "").strip()
+        fid = str(r.get("family_id") or "").strip()
+        if did and did in canonical_doc_split:
+            c_sp, c_fid = canonical_doc_split[did]
+            if c_fid and not fid:
+                r["family_id"] = c_fid
+            return c_sp
+        if fid and fid in canonical_fam_split:
+            return canonical_fam_split[fid]
+        return ""
+
     reason_train_rows: List[Dict[str, Any]] = []
     reason_val_rows: List[Dict[str, Any]] = [r for r in raw_reason_val_in if _norm_split_label(r.get("split")) != "train"]
     for r in raw_reason_in:
-        sp = _norm_split_label(r.get("split"))
+        sp = _resolve_row_split(r)
         if sp == "validation":
             reason_val_rows.append(r)
         elif sp != "test":
@@ -1401,11 +1830,16 @@ def build_mixes(args: argparse.Namespace) -> Dict[str, Any]:
 
     facts_train_rows: List[Dict[str, Any]] = []
     facts_val_rows: List[Dict[str, Any]] = [r for r in raw_facts_val_in if _norm_split_label(r.get("split")) != "train"]
+    test_leaks_skipped = 0
     for r in raw_facts_in:
-        sp = _norm_split_label(r.get("split"))
+        sp = _resolve_row_split(r)
         if sp == "validation":
+            r["split"] = "validation"
             facts_val_rows.append(r)
-        elif sp != "test":
+        elif sp == "test":
+            test_leaks_skipped += 1
+        else:
+            r["split"] = "train"
             facts_train_rows.append(r)
 
     has_explicit_val_inputs = bool(bps_val_path or reasoning_val_path or facts_val_path)
@@ -1417,7 +1851,7 @@ def build_mixes(args: argparse.Namespace) -> Dict[str, Any]:
         reason_train_rows, reason_val_rows = _split_docs_by_family(reason_train_rows, args.val_ratio)
         facts_train_rows, facts_val_rows = _split_docs_by_family(facts_train_rows, args.val_ratio)
 
-    # Cross-split family / doc / text hash leakage guard on raw source records.
+    # Cross-split family / doc / text hash leakage guard on raw source records (+ test exclusion).
     train_fam_keys: set[str] = set()
     train_doc_ids: set[str] = set()
     train_txt_hashes: set[str] = set()
@@ -1429,8 +1863,16 @@ def build_mixes(args: argparse.Namespace) -> Dict[str, Any]:
             train_doc_ids.add(did)
         if th:
             train_txt_hashes.add(th)
+    test_fam_keys: set[str] = set()
+    test_doc_ids: set[str] = set()
+    for r in raw_bps_test_in:
+        fk, did, _ = _row_identity_keys(r)
+        if fk:
+            test_fam_keys.add(fk)
+        if did:
+            test_doc_ids.add(did)
 
-    cross_split_blocked = 0
+    cross_split_blocked = test_leaks_skipped
 
     def _filter_val_rows(rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
         nonlocal cross_split_blocked
@@ -1447,11 +1889,18 @@ def build_mixes(args: argparse.Namespace) -> Dict[str, Any]:
     reason_val_rows = _filter_val_rows(reason_val_rows)
     facts_val_rows = _filter_val_rows(facts_val_rows)
 
-    # Build raw SFT pools for train.
+    # Build raw SFT pools for train (and collect held-out validation splits from local pools).
     bps_sft_raw = _build_bps_sft_pool(bps_train_rows, reason_train_rows, facts_train_rows, rng, include_anchors=True, split_tag="train")
-    local_reason = _build_local_reasoning_pool(facts_train_rows, reason_train_rows)
-    local_instr = _build_local_instruction_pool()
-    local_code = _build_local_code_pool(facts_train_rows)
+    local_reason_all = _build_local_reasoning_pool(facts_train_rows, reason_train_rows)
+    local_instr_all = _build_local_instruction_pool()
+    local_code_all = _build_local_code_pool(facts_train_rows, split_tag="train")
+
+    local_reason = [r for r in local_reason_all if r.get("split") != "validation"]
+    local_reason_val = [r for r in local_reason_all if r.get("split") == "validation"]
+    local_instr = [r for r in local_instr_all if r.get("split") != "validation"]
+    local_instr_val = [r for r in local_instr_all if r.get("split") == "validation"]
+    local_code = [r for r in local_code_all if r.get("split") != "validation"]
+    local_code_val = [r for r in local_code_all if r.get("split") == "validation"]
 
     q_bps = int(round(args.target_sft * 0.35))
     q_reason = int(round(args.target_sft * 0.25))
@@ -1465,12 +1914,20 @@ def build_mixes(args: argparse.Namespace) -> Dict[str, Any]:
         hf_reason, hf_instr, hf_code = _load_hf_sft_sources(q_reason, q_instr, q_code, args.seed)
 
     # Deduplicate across ALL train categories together and resolve conflicting answers on identical prompts.
-    all_train_candidates = (
+    all_train_candidates_raw = (
         bps_sft_raw
         + local_reason + hf_reason
         + local_code + hf_code
         + local_instr + hf_instr
     )
+    all_train_candidates: List[Dict[str, Any]] = []
+    for r in all_train_candidates_raw:
+        fk = str(r.get("family_id") or "").strip()
+        did = str(r.get("source_document_id") or "").strip()
+        if (fk and fk in test_fam_keys) or (did and did in test_doc_ids):
+            cross_split_blocked += 1
+            continue
+        all_train_candidates.append(r)
     all_train_deduped, sft_dups_removed, sft_conflicts_resolved = _dedup_and_resolve_sft(all_train_candidates)
 
     bps_sft = [r for r in all_train_deduped if r.get("category") == "bps"]
@@ -1478,7 +1935,7 @@ def build_mixes(args: argparse.Namespace) -> Dict[str, Any]:
     instr_pool = [r for r in all_train_deduped if r.get("category") == "instruction"]
     code_pool = [r for r in all_train_deduped if r.get("category") == "code"]
 
-    # Build & write independent SFT validation BEFORE any _fill_quota oversampling.
+    # Build & write independent SFT validation across ALL domains BEFORE any _fill_quota oversampling.
     out_sft = Path(args.out_sft)
     out_sft_val: Optional[Path] = None
     if args.out_sft_val:
@@ -1488,9 +1945,12 @@ def build_mixes(args: argparse.Namespace) -> Dict[str, Any]:
 
     val_sft_unique: List[Dict[str, Any]] = []
     if out_sft_val is not None:
-        val_candidates = _build_bps_sft_pool(
+        val_bps_cands = _build_bps_sft_pool(
             bps_val_rows, reason_val_rows, facts_val_rows, rng, include_anchors=False, split_tag="validation"
         )
+        val_reason_cands = [r for r in _build_local_reasoning_pool(facts_val_rows, reason_val_rows) if r.get("split") == "validation" or r.get("source") == "bps_stat_cot"]
+        val_code_cands = [r for r in _build_local_code_pool(facts_val_rows, split_tag="validation") if r.get("split") == "validation" or r.get("source") in ("local_code_bps_python", "local_code_bps_sql")]
+        val_candidates = val_bps_cands + local_reason_val + val_reason_cands + local_instr_val + local_code_val + val_code_cands
         val_deduped, _, val_conflicts = _dedup_and_resolve_sft(val_candidates)
         sft_conflicts_resolved += val_conflicts
         train_prompt_sigs = {_sft_prompt_and_answer_sigs(r["messages"])[0] for r in all_train_deduped}
@@ -1498,7 +1958,11 @@ def build_mixes(args: argparse.Namespace) -> Dict[str, Any]:
             p_sig, _ = _sft_prompt_and_answer_sigs(r["messages"])
             fk = str(r.get("family_id") or "").strip()
             did = str(r.get("source_document_id") or "").strip()
-            if p_sig in train_prompt_sigs or (fk and fk in train_fam_keys) or (did and did in train_doc_ids):
+            if (
+                p_sig in train_prompt_sigs
+                or (fk and (fk in train_fam_keys or fk in test_fam_keys))
+                or (did and (did in train_doc_ids or did in test_doc_ids))
+            ):
                 cross_split_blocked += 1
                 continue
             r["split"] = "validation"
@@ -1545,15 +2009,19 @@ def build_mixes(args: argparse.Namespace) -> Dict[str, Any]:
     rng.shuffle(enforced_sft)
     _write_jsonl_atomic(out_sft, enforced_sft)
 
-    # DPO train & independent DPO validation.
+    # DPO train & independent multi-domain DPO validation.
     dpo_bps_train_raw = _build_bps_dpo_pool(facts_train_rows, bps_train_rows, rng, include_static=True, split_tag="train")
+    local_dpo_all = _build_local_dpo_non_bps_pool(args.seed)
+    local_dpo_train = [p for p in local_dpo_all if p.get("split") != "validation"]
+    local_dpo_val = [p for p in local_dpo_all if p.get("split") == "validation"]
+
     q_dpo_bps = args.target_dpo // 2
     q_dpo_gen = args.target_dpo - q_dpo_bps
     hf_dpo = [] if args.no_hf else _load_hf_dpo_sources(q_dpo_gen, args.seed)
     dpo_bps_train, dpo_tr_conf = _dedup_dpo(dpo_bps_train_raw)
-    hf_dpo_dedup, dpo_hf_conf = _dedup_dpo(hf_dpo)
+    gen_dpo_dedup, dpo_hf_conf = _dedup_dpo(local_dpo_train + hf_dpo)
     dpo_bps_train, late_tr = _check_and_filter_dpo_seq_len(dpo_bps_train, args.seq_len, tokenizer=tok)
-    hf_dpo_dedup, late_hf = _check_and_filter_dpo_seq_len(hf_dpo_dedup, args.seq_len, tokenizer=tok)
+    gen_dpo_dedup, late_hf = _check_and_filter_dpo_seq_len(gen_dpo_dedup, args.seq_len, tokenizer=tok)
 
     out_dpo = Path(args.out_dpo)
     out_dpo_val: Optional[Path] = None
@@ -1566,16 +2034,20 @@ def build_mixes(args: argparse.Namespace) -> Dict[str, Any]:
     dpo_val_conf = 0
     late_val = 0
     if out_dpo_val is not None:
-        # Never copy train BPS into DPO val and never multiply static pairs 12x into val!
-        dpo_val_raw = _build_bps_dpo_pool(facts_val_rows, bps_val_rows, rng, include_static=False, split_tag="validation")
-        dpo_val_dedup, dpo_val_conf = _dedup_dpo(dpo_val_raw)
+        # Never copy train BPS into DPO val and never multiply static pairs into val.
+        dpo_val_bps = _build_bps_dpo_pool(facts_val_rows, bps_val_rows, rng, include_static=False, split_tag="validation")
+        dpo_val_dedup, dpo_val_conf = _dedup_dpo(dpo_val_bps + local_dpo_val)
         dpo_val_dedup, late_val = _check_and_filter_dpo_seq_len(dpo_val_dedup, args.seq_len, tokenizer=tok)
-        train_dpo_psigs = {_dpo_prompt_sig(p["prompt_messages"]) for p in (dpo_bps_train + hf_dpo_dedup)}
+        train_dpo_psigs = {_dpo_prompt_sig(p["prompt_messages"]) for p in (dpo_bps_train + gen_dpo_dedup)}
         for p in dpo_val_dedup:
             psig = _dpo_prompt_sig(p["prompt_messages"])
             fk = str(p.get("family_id") or "").strip()
             did = str(p.get("source_document_id") or "").strip()
-            if psig in train_dpo_psigs or (fk and fk in train_fam_keys) or (did and did in train_doc_ids):
+            if (
+                psig in train_dpo_psigs
+                or (fk and (fk in train_fam_keys or fk in test_fam_keys))
+                or (did and (did in train_doc_ids or did in test_doc_ids))
+            ):
                 cross_split_blocked += 1
                 continue
             p["split"] = "validation"
@@ -1587,7 +2059,7 @@ def build_mixes(args: argparse.Namespace) -> Dict[str, Any]:
         rng.shuffle(dpo_val_unique)
         _write_jsonl_atomic(out_dpo_val, dpo_val_unique)
 
-    gen_dpo_pool = hf_dpo_dedup if hf_dpo_dedup else dpo_bps_train
+    gen_dpo_pool = gen_dpo_dedup if gen_dpo_dedup else dpo_bps_train
     dpo_final = _fill_quota(dpo_bps_train, q_dpo_bps, rng) + _fill_quota(gen_dpo_pool, q_dpo_gen, rng)
     rng.shuffle(dpo_final)
     _write_jsonl_atomic(out_dpo, dpo_final)
@@ -1627,7 +2099,7 @@ def build_mixes(args: argparse.Namespace) -> Dict[str, Any]:
         "sft_val_by_source": val_src,
         "sft_val_by_lang": val_lang,
         "dpo_count": len(dpo_final),
-        "dpo_unique_count": len(dpo_bps_train) + len(hf_dpo_dedup),
+        "dpo_unique_count": len(dpo_bps_train) + len(gen_dpo_dedup),
         "dpo_by_source": dpo_tr_src,
         "dpo_val_count": len(dpo_val_unique),
         "dpo_val_by_source": dpo_val_src,

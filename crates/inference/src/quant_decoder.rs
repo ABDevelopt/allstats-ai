@@ -3,9 +3,10 @@
 //! Optimized for CPU execution via column-major INT8 layout, runtime AVX2+FMA SIMD kernels,
 //! a persistent `CpuPool`, zero-alloc scratch reuse, and parallel direct `.safetensors` quantization.
 
+use crate::gguf::{load_gguf_bundle, ChatPromptStyle, GgufModelInfo};
 use crate::kv_cache::{
-    apply_rope_2d, causal_attention_cached_into, rms_norm_rows_into, sample_next_token,
-    silu_mul_into, KvCache, LayerKvCache,
+    apply_rope_mode_2d, causal_attention_cached_into, rms_norm_rows_inplace, rms_norm_rows_into,
+    sample_next_token, silu_mul_into, KvCache, LayerKvCache,
 };
 use crate::pool::parallel_for;
 use crate::quant::{matmul_multi_m1_into, QuantizedMatrixInt8};
@@ -13,7 +14,7 @@ use allstats_autograd::precompute_rope_freqs;
 use allstats_llm::{format_chat_messages, ChatMessage};
 use allstats_nn::{parse_safetensors_header, SafetensorsTensorView};
 use allstats_tensor::{JsonValue, SeededRng, Tensor, TensorError};
-use allstats_tokenizer::{BpeTokenizer, Tokenizer};
+use allstats_tokenizer::{BpeTokenizer, GgufTokenizer, Tokenizer};
 use allstats_transformer::{TransformerConfig, TransformerDecoder};
 use std::collections::BTreeMap;
 use std::fs;
@@ -26,6 +27,11 @@ pub struct QuantizedBlock {
     pub wk: QuantizedMatrixInt8,
     pub wv: QuantizedMatrixInt8,
     pub wo: QuantizedMatrixInt8,
+    pub bq: Option<Vec<f32>>,
+    pub bk: Option<Vec<f32>>,
+    pub bv: Option<Vec<f32>>,
+    pub q_norm_gamma: Option<Vec<f32>>,
+    pub k_norm_gamma: Option<Vec<f32>>,
     pub norm2_gamma: Vec<f32>,
     pub w_gate: QuantizedMatrixInt8,
     pub w_up: QuantizedMatrixInt8,
@@ -34,11 +40,17 @@ pub struct QuantizedBlock {
 
 impl QuantizedBlock {
     pub fn byte_size(&self) -> usize {
+        let opt_bytes = |o: &Option<Vec<f32>>| o.as_ref().map_or(0, |v| v.len() * 4);
         self.norm1_gamma.len() * std::mem::size_of::<f32>()
             + self.wq.byte_size()
             + self.wk.byte_size()
             + self.wv.byte_size()
             + self.wo.byte_size()
+            + opt_bytes(&self.bq)
+            + opt_bytes(&self.bk)
+            + opt_bytes(&self.bv)
+            + opt_bytes(&self.q_norm_gamma)
+            + opt_bytes(&self.k_norm_gamma)
             + self.norm2_gamma.len() * std::mem::size_of::<f32>()
             + self.w_gate.byte_size()
             + self.w_up.byte_size()
@@ -67,6 +79,11 @@ pub struct DecodeScratch {
 #[derive(Debug, Clone)]
 pub struct QuantizedDecoder {
     pub config: TransformerConfig,
+    pub n_kv_heads: usize,
+    pub head_dim: usize,
+    pub rope_neox: bool,
+    pub bos_token_id: usize,
+    pub eos_token_id: usize,
     pub token_emb: Vec<f32>,
     pub blocks: Vec<QuantizedBlock>,
     pub final_norm_gamma: Vec<f32>,
@@ -113,6 +130,11 @@ impl QuantizedDecoder {
                 wk: QuantizedMatrixInt8::from_tensor(&b.attn.wk.weight.data())?,
                 wv: QuantizedMatrixInt8::from_tensor(&b.attn.wv.weight.data())?,
                 wo: QuantizedMatrixInt8::from_tensor(&b.attn.wo.weight.data())?,
+                bq: None,
+                bk: None,
+                bv: None,
+                q_norm_gamma: None,
+                k_norm_gamma: None,
                 norm2_gamma: b.norm2.gamma.data().data,
                 w_gate: QuantizedMatrixInt8::from_tensor(&b.ffn.w_gate.weight.data())?,
                 w_up: QuantizedMatrixInt8::from_tensor(&b.ffn.w_up.weight.data())?,
@@ -120,6 +142,11 @@ impl QuantizedDecoder {
             });
         }
         Ok(Self {
+            head_dim: dec.config.head_dim(),
+            n_kv_heads: dec.config.n_heads,
+            rope_neox: true,
+            bos_token_id: BpeTokenizer::default().bos_id(),
+            eos_token_id: BpeTokenizer::default().eos_id(),
             config: dec.config.clone(),
             token_emb: dec.token_emb.weight.data().data,
             blocks,
@@ -210,6 +237,11 @@ impl QuantizedDecoder {
                 wk: iter.next().expect("wk")?,
                 wv: iter.next().expect("wv")?,
                 wo: iter.next().expect("wo")?,
+                bq: None,
+                bk: None,
+                bv: None,
+                q_norm_gamma: None,
+                k_norm_gamma: None,
                 norm2_gamma: n2,
                 w_gate: iter.next().expect("w_gate")?,
                 w_up: iter.next().expect("w_up")?,
@@ -217,8 +249,14 @@ impl QuantizedDecoder {
             });
         }
 
-        let (cos, sin) = precompute_rope_freqs(cfg.max_seq_len, cfg.head_dim(), cfg.rope_base);
+        let head_dim = cfg.head_dim();
+        let (cos, sin) = precompute_rope_freqs(cfg.max_seq_len, head_dim, cfg.rope_base);
         Ok(Self {
+            n_kv_heads: cfg.n_heads,
+            head_dim,
+            rope_neox: true,
+            bos_token_id: BpeTokenizer::default().bos_id(),
+            eos_token_id: BpeTokenizer::default().eos_id(),
             config: cfg,
             token_emb,
             blocks,
@@ -246,16 +284,16 @@ impl QuantizedDecoder {
     }
 
     pub fn new_cache(&self) -> KvCache {
-        let head_dim = self.config.head_dim();
+        let head_dim = self.head_dim;
         let prealloc_tokens = self.config.max_seq_len.min(256);
-        let prealloc_floats = prealloc_tokens * self.config.n_heads * head_dim;
+        let prealloc_floats = prealloc_tokens * self.n_kv_heads * head_dim;
         KvCache {
             layers: (0..self.config.n_layers)
                 .map(|_| LayerKvCache {
                     k: Vec::with_capacity(prealloc_floats),
                     v: Vec::with_capacity(prealloc_floats),
                     seq_len: 0,
-                    n_heads: self.config.n_heads,
+                    n_heads: self.n_kv_heads,
                     head_dim,
                 })
                 .collect(),
@@ -286,7 +324,10 @@ impl QuantizedDecoder {
         let d_model = cfg.d_model;
         let ffn_dim = cfg.ffn_dim;
         let n_heads = cfg.n_heads;
-        let head_dim = cfg.head_dim();
+        let n_kv_heads = self.n_kv_heads;
+        let head_dim = self.head_dim;
+        let q_dim = n_heads * head_dim;
+        let kv_dim = n_kv_heads * head_dim;
         let half = head_dim / 2;
         let scale = 1.0_f32 / (head_dim as f32).sqrt();
 
@@ -308,10 +349,10 @@ impl QuantizedDecoder {
         let td = t_new * d_model;
         let tf = t_new * ffn_dim;
         scratch.normed.resize(td, 0.0);
-        scratch.q.resize(td, 0.0);
-        scratch.k.resize(td, 0.0);
-        scratch.v.resize(td, 0.0);
-        scratch.attn_out.resize(td, 0.0);
+        scratch.q.resize(t_new * q_dim, 0.0);
+        scratch.k.resize(t_new * kv_dim, 0.0);
+        scratch.v.resize(t_new * kv_dim, 0.0);
+        scratch.attn_out.resize(t_new * q_dim, 0.0);
         scratch.proj.resize(td, 0.0);
         scratch.gate.resize(tf, 0.0);
         scratch.up.resize(tf, 0.0);
@@ -348,7 +389,33 @@ impl QuantizedDecoder {
                     .matmul_rows_into(&scratch.normed, t_new, &mut scratch.v)?;
             }
 
-            apply_rope_2d(
+            for (buf, dim, opt_bias) in [
+                (&mut scratch.q, q_dim, &block.bq),
+                (&mut scratch.k, kv_dim, &block.bk),
+                (&mut scratch.v, kv_dim, &block.bv),
+            ] {
+                if let Some(bias) = opt_bias {
+                    for row in buf.chunks_exact_mut(dim) {
+                        for (dst, &b) in row.iter_mut().zip(bias.iter()) {
+                            *dst += b;
+                        }
+                    }
+                }
+            }
+            if let Some(ref qn) = block.q_norm_gamma {
+                rms_norm_rows_inplace(&mut scratch.q, t_new * n_heads, head_dim, qn, cfg.rms_eps);
+            }
+            if let Some(ref kn) = block.k_norm_gamma {
+                rms_norm_rows_inplace(
+                    &mut scratch.k,
+                    t_new * n_kv_heads,
+                    head_dim,
+                    kn,
+                    cfg.rms_eps,
+                );
+            }
+
+            apply_rope_mode_2d(
                 &mut scratch.q,
                 t_new,
                 n_heads,
@@ -357,16 +424,18 @@ impl QuantizedDecoder {
                 &self.cos,
                 &self.sin,
                 start_pos,
+                self.rope_neox,
             );
-            apply_rope_2d(
+            apply_rope_mode_2d(
                 &mut scratch.k,
                 t_new,
-                n_heads,
+                n_kv_heads,
                 head_dim,
                 half,
                 &self.cos,
                 &self.sin,
                 start_pos,
+                self.rope_neox,
             );
 
             let layer_cache = &mut cache.layers[layer_idx];
@@ -377,7 +446,7 @@ impl QuantizedDecoder {
                 layer_cache,
                 t_new,
                 start_pos,
-                d_model,
+                q_dim,
                 n_heads,
                 head_dim,
                 scale,
@@ -497,6 +566,12 @@ impl QuantizedDecoder {
         Ok(tokenizer.decode(&ids))
     }
 
+    pub fn load_gguf<P: AsRef<Path>>(
+        path: P,
+    ) -> Result<(Self, GgufTokenizer, GgufModelInfo), TensorError> {
+        load_gguf_bundle(path)
+    }
+
     /// Formats a multi-turn `ChatMessage` history and generates an assistant reply using
     /// the INT8 KV-cache decoder, stopping on EOS or chat turn boundary tags (`<|end|>`, `<|user|>`).
     pub fn generate_chat_reply(
@@ -515,6 +590,86 @@ impl QuantizedDecoder {
         if ids.is_empty() {
             ids.push(tokenizer.bos_id());
         }
+        let mut stop_ids = vec![tokenizer.eos_id()];
+        let end_tok = tokenizer.encode_with_special("<|end|>", true, false);
+        if end_tok.len() == 1 {
+            stop_ids.push(end_tok[0]);
+        }
+        self.decode_chat_until_stop(
+            ids,
+            max_new_tokens,
+            temperature,
+            top_k,
+            rng,
+            1.15,
+            true,
+            &stop_ids,
+            &["<|end|>", "<|user|>", "<|system|>"],
+            |slice| tokenizer.decode(slice),
+        )
+    }
+
+    /// Generates an assistant reply for a GGUF model using its detected `ChatPromptStyle` and `GgufTokenizer`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn generate_chat_gguf(
+        &self,
+        tokenizer: &GgufTokenizer,
+        style: ChatPromptStyle,
+        history: &[ChatMessage],
+        max_new_tokens: usize,
+        temperature: f32,
+        top_k: Option<usize>,
+        rng: &mut SeededRng,
+    ) -> Result<String, TensorError> {
+        let prompt = style.format_prompt(history);
+        let add_bos = style.add_bos_prefix() && tokenizer.add_bos;
+        let mut ids = tokenizer.encode_with_options(&prompt, add_bos, false);
+        if ids.is_empty() {
+            ids.push(self.bos_token_id);
+        }
+
+        let stop_tags = style.stop_strings();
+        let mut stop_ids = Vec::with_capacity(stop_tags.len() + 1);
+        stop_ids.push(self.eos_token_id);
+        for &tag in stop_tags {
+            if let Some(tid) = tokenizer.token_id(tag) {
+                if !stop_ids.contains(&tid) {
+                    stop_ids.push(tid);
+                }
+            }
+        }
+
+        self.decode_chat_until_stop(
+            ids,
+            max_new_tokens,
+            temperature,
+            top_k,
+            rng,
+            1.08,
+            false,
+            &stop_ids,
+            stop_tags,
+            |slice| tokenizer.decode_with_options(slice, false),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn decode_chat_until_stop<F>(
+        &self,
+        mut ids: Vec<usize>,
+        max_new_tokens: usize,
+        temperature: f32,
+        top_k: Option<usize>,
+        rng: &mut SeededRng,
+        rep_penalty: f32,
+        include_prompt_in_rep: bool,
+        stop_ids: &[usize],
+        stop_tags: &[&str],
+        decode_fn: F,
+    ) -> Result<String, TensorError>
+    where
+        F: Fn(&[usize]) -> String,
+    {
         let max_ctx = self.config.max_seq_len;
         if ids.len() >= max_ctx {
             ids = ids[ids.len() - (max_ctx - 1)..].to_vec();
@@ -526,50 +681,47 @@ impl QuantizedDecoder {
         let v = self.config.vocab_size;
         let mut last_logits = scratch.logits[(ids.len() - 1) * v..ids.len() * v].to_vec();
 
-        let rep_penalty = 1.15_f32;
+        let primary_eos = stop_ids.first().copied().unwrap_or(self.eos_token_id);
         let mut gen_ids = Vec::with_capacity(max_new_tokens);
         let mut seen_toks = Vec::with_capacity(128);
-        let end_tok = tokenizer.encode_with_special("<|end|>", true, false);
-        let single_end_id = if end_tok.len() == 1 {
-            Some(end_tok[0])
-        } else {
-            None
-        };
 
         for step in 0..max_new_tokens {
             if cache.seq_len() >= max_ctx {
                 break;
             }
-            let total_seen = ids.len() + gen_ids.len();
-            let start = total_seen.saturating_sub(128);
-            seen_toks.clear();
-            seen_toks.extend(ids.iter().chain(gen_ids.iter()).skip(start).copied());
-            seen_toks.sort_unstable();
-            seen_toks.dedup();
-            for &tok_id in &seen_toks {
-                if let Some(val) = last_logits.get_mut(tok_id) {
-                    *val = if *val > 0.0 {
-                        *val / rep_penalty
-                    } else {
-                        *val * rep_penalty
-                    };
+            if rep_penalty > 1.0 {
+                seen_toks.clear();
+                if include_prompt_in_rep {
+                    let start = (ids.len() + gen_ids.len()).saturating_sub(128);
+                    seen_toks.extend(ids.iter().chain(gen_ids.iter()).skip(start).copied());
+                } else {
+                    let start = gen_ids.len().saturating_sub(64);
+                    seen_toks.extend(gen_ids.iter().skip(start).copied());
+                }
+                seen_toks.sort_unstable();
+                seen_toks.dedup();
+                for &tok_id in &seen_toks {
+                    if stop_ids.contains(&tok_id) {
+                        continue;
+                    }
+                    if let Some(val) = last_logits.get_mut(tok_id) {
+                        *val = if *val > 0.0 {
+                            *val / rep_penalty
+                        } else {
+                            *val * rep_penalty
+                        };
+                    }
                 }
             }
-            let next_id = sample_next_token(
-                &mut last_logits,
-                temperature,
-                top_k,
-                rng,
-                tokenizer.eos_id(),
-            )?;
-            if next_id == tokenizer.eos_id() || single_end_id == Some(next_id) {
+            let next_id =
+                sample_next_token(&mut last_logits, temperature, top_k, rng, primary_eos)?;
+            if stop_ids.contains(&next_id) {
                 break;
             }
             gen_ids.push(next_id);
             let tail_start = gen_ids.len().saturating_sub(10);
-            let tail = tokenizer.decode(&gen_ids[tail_start..]);
-            if tail.contains("<|end|>") || tail.contains("<|user|>") || tail.contains("<|system|>")
-            {
+            let tail = decode_fn(&gen_ids[tail_start..]);
+            if stop_tags.iter().any(|tag| tail.contains(tag)) {
                 break;
             }
             if step + 1 < max_new_tokens && cache.seq_len() < max_ctx {
@@ -578,9 +730,9 @@ impl QuantizedDecoder {
             }
         }
 
-        let mut reply = tokenizer.decode(&gen_ids);
+        let mut reply = decode_fn(&gen_ids);
         let mut cut_at = reply.len();
-        for stop_tag in ["<|end|>", "<|user|>", "<|system|>"] {
+        for &stop_tag in stop_tags {
             if let Some(pos) = reply.find(stop_tag) {
                 if pos < cut_at {
                     cut_at = pos;

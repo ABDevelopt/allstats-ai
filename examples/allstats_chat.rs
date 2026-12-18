@@ -1,11 +1,11 @@
 use allstats_ai::datasets::{load_jsonl, OntologyRecord};
 use allstats_ai::embedding::Bm25Index;
-use allstats_ai::inference::QuantizedDecoder;
+use allstats_ai::inference::{ChatPromptStyle, GgufModelInfo, QuantizedDecoder};
 use allstats_ai::llm::{
     verify_citations, ChatMessage, ChatRole, ChatSession, RagResponse, StatisticalRagEngine,
 };
-use allstats_ai::tensor::SeededRng;
-use allstats_ai::tokenizer::{BpeTokenizer, Tokenizer};
+use allstats_ai::tensor::{SeededRng, TensorError};
+use allstats_ai::tokenizer::{BpeTokenizer, GgufTokenizer, Tokenizer};
 use allstats_ai::transformer::TransformerEncoder;
 use std::collections::HashSet;
 use std::io::{self, BufRead, Write};
@@ -42,6 +42,58 @@ struct GenConfig {
     max_tokens: usize,
     temperature: f32,
     top_k: usize,
+}
+
+enum GenerativeBundle {
+    Safetensors {
+        decoder: QuantizedDecoder,
+        tokenizer: BpeTokenizer,
+    },
+    Gguf {
+        decoder: QuantizedDecoder,
+        tokenizer: Box<GgufTokenizer>,
+        chat_style: ChatPromptStyle,
+    },
+}
+
+impl GenerativeBundle {
+    fn generate_reply(
+        &self,
+        history: &[ChatMessage],
+        cfg: &GenConfig,
+        rng: &mut SeededRng,
+    ) -> Result<String, TensorError> {
+        match self {
+            Self::Safetensors { decoder, tokenizer } => decoder.generate_chat_reply(
+                tokenizer,
+                history,
+                cfg.max_tokens,
+                cfg.temperature,
+                Some(cfg.top_k),
+                rng,
+            ),
+            Self::Gguf {
+                decoder,
+                tokenizer,
+                chat_style,
+            } => decoder.generate_chat_gguf(
+                tokenizer,
+                *chat_style,
+                history,
+                cfg.max_tokens,
+                cfg.temperature,
+                Some(cfg.top_k),
+                rng,
+            ),
+        }
+    }
+
+    fn tool_name(&self) -> &'static str {
+        match self {
+            Self::Safetensors { .. } => "quantized_decoder_int8",
+            Self::Gguf { .. } => "quantized_decoder_gguf_int8",
+        }
+    }
 }
 
 fn load_full_corpus() -> Vec<OntologyRecord> {
@@ -89,7 +141,7 @@ fn handle_turn(
     mode: ChatMode,
     engine: &StatisticalRagEngine<'_>,
     session: &mut ChatSession,
-    gen_bundle: Option<&(QuantizedDecoder, BpeTokenizer)>,
+    gen_bundle: Option<&GenerativeBundle>,
     gen_cfg: &GenConfig,
     rng: &mut SeededRng,
     query: &str,
@@ -97,10 +149,10 @@ fn handle_turn(
     match mode {
         ChatMode::Rag => session.ask(engine, query),
         ChatMode::Gen => {
-            let Some((qdec, tok)) = gen_bundle else {
+            let Some(bundle) = gen_bundle else {
                 return RagResponse {
                     answer:
-                        "Model generatif INT8 belum dimuat. Sertakan `--model <path.safetensors>`."
+                        "Model generatif INT8 belum dimuat. Sertakan `--model <path.safetensors|path.gguf>`."
                             .to_string(),
                     intent: "generative_unavailable".to_string(),
                     tool_used: None,
@@ -113,14 +165,7 @@ fn handle_turn(
             session
                 .history
                 .push(ChatMessage::new(ChatRole::User, query));
-            let reply = match qdec.generate_chat_reply(
-                tok,
-                &session.history,
-                gen_cfg.max_tokens,
-                gen_cfg.temperature,
-                Some(gen_cfg.top_k),
-                rng,
-            ) {
+            let reply = match bundle.generate_reply(&session.history, gen_cfg, rng) {
                 Ok(text) if !text.is_empty() => text,
                 Ok(_) => "(Model belum menghasilkan teks percakapan yang memadai.)".to_string(),
                 Err(e) => format!("Gagal menjalankan dekoder INT8: {e}"),
@@ -131,7 +176,7 @@ fn handle_turn(
             RagResponse {
                 answer: reply,
                 intent: "generative_int8".to_string(),
-                tool_used: Some("quantized_decoder_int8".to_string()),
+                tool_used: Some(bundle.tool_name().to_string()),
                 citations: Vec::new(),
                 abstained: false,
                 latency_ms: t0.elapsed().as_secs_f64() * 1000.0,
@@ -140,18 +185,11 @@ fn handle_turn(
         ChatMode::Hybrid => {
             let rag_resp = session.ask(engine, query);
             if rag_resp.intent == "statistical_qa_abstain" {
-                if let Some((qdec, tok)) = gen_bundle {
+                if let Some(bundle) = gen_bundle {
                     let t0 = Instant::now();
                     // Replace placeholder abstention reply with INT8 generative turn
                     session.history.pop();
-                    if let Ok(reply) = qdec.generate_chat_reply(
-                        tok,
-                        &session.history,
-                        gen_cfg.max_tokens,
-                        gen_cfg.temperature,
-                        Some(gen_cfg.top_k),
-                        rng,
-                    ) {
+                    if let Ok(reply) = bundle.generate_reply(&session.history, gen_cfg, rng) {
                         if !reply.is_empty() {
                             session
                                 .history
@@ -159,7 +197,7 @@ fn handle_turn(
                             return RagResponse {
                                 answer: reply,
                                 intent: "generative_fallback".to_string(),
-                                tool_used: Some("quantized_decoder_int8".to_string()),
+                                tool_used: Some(bundle.tool_name().to_string()),
                                 citations: Vec::new(),
                                 abstained: false,
                                 latency_ms: rag_resp.latency_ms
@@ -258,45 +296,78 @@ fn main() {
     };
 
     let gen_bundle = if let Some(ref mpath) = model_path {
-        let qdec = QuantizedDecoder::load_safetensors(mpath).unwrap_or_else(|e| {
-            eprintln!("Error memuat model safetensors '{mpath}': {e}");
-            std::process::exit(1);
-        });
-        let chosen_bpe = bpe_override.clone().unwrap_or_else(|| {
-            let candidates = [
-                "checkpoints/bpe_v0.3_48k.json",
-                "checkpoints/bpe_v0.3_code.json",
-                "checkpoints/bpe_v0.2.json",
-                "checkpoints/bpe_v0.1.json",
-            ];
-            candidates
-                .iter()
-                .find(|p| {
-                    Path::new(p).exists()
-                        && BpeTokenizer::load_from_file(p)
-                            .map(|t| t.vocab_size() == qdec.config.vocab_size)
-                            .unwrap_or(false)
-                })
-                .copied()
-                .unwrap_or_else(|| {
-                    candidates
-                        .iter()
-                        .find(|p| Path::new(p).exists())
-                        .copied()
-                        .unwrap_or("checkpoints/bpe_v0.1.json")
-                })
-                .to_string()
-        });
-        let tok = BpeTokenizer::load_from_file(&chosen_bpe).unwrap_or_else(|e| {
-            eprintln!("Error memuat tokenizer BPE '{chosen_bpe}': {e}");
-            std::process::exit(1);
-        });
-        println!(
-            "Loaded INT8 QuantizedDecoder '{mpath}' ({:.2} MB RAM, vocab={})",
-            (qdec.memory_bytes() as f64) / (1024.0 * 1024.0),
-            tok.vocab_size()
-        );
-        Some((qdec, tok))
+        let is_gguf = Path::new(mpath)
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("gguf"));
+
+        if is_gguf {
+            let (qdec, tok, info): (QuantizedDecoder, GgufTokenizer, GgufModelInfo) =
+                QuantizedDecoder::load_gguf(mpath).unwrap_or_else(|e| {
+                    eprintln!("Error memuat model GGUF '{mpath}': {e}");
+                    std::process::exit(1);
+                });
+            println!(
+                "Loaded GGUF QuantizedDecoder '{}' ({:.2} MB RAM, arch={}, layers={}, heads={}/{}, head_dim={}, vocab={}, chat={})",
+                info.model_name,
+                (qdec.memory_bytes() as f64) / (1024.0 * 1024.0),
+                info.architecture,
+                info.n_layers,
+                info.n_heads,
+                info.n_kv_heads,
+                info.head_dim,
+                info.vocab_size,
+                info.chat_style.name(),
+            );
+            Some(GenerativeBundle::Gguf {
+                decoder: qdec,
+                tokenizer: Box::new(tok),
+                chat_style: info.chat_style,
+            })
+        } else {
+            let qdec = QuantizedDecoder::load_safetensors(mpath).unwrap_or_else(|e| {
+                eprintln!("Error memuat model safetensors '{mpath}': {e}");
+                std::process::exit(1);
+            });
+            let chosen_bpe = bpe_override.clone().unwrap_or_else(|| {
+                let candidates = [
+                    "checkpoints/bpe_v0.3_48k.json",
+                    "checkpoints/bpe_v0.3_code.json",
+                    "checkpoints/bpe_v0.2.json",
+                    "checkpoints/bpe_v0.1.json",
+                ];
+                candidates
+                    .iter()
+                    .find(|p| {
+                        Path::new(p).exists()
+                            && BpeTokenizer::load_from_file(p)
+                                .map(|t| t.vocab_size() == qdec.config.vocab_size)
+                                .unwrap_or(false)
+                    })
+                    .copied()
+                    .unwrap_or_else(|| {
+                        candidates
+                            .iter()
+                            .find(|p| Path::new(p).exists())
+                            .copied()
+                            .unwrap_or("checkpoints/bpe_v0.1.json")
+                    })
+                    .to_string()
+            });
+            let tok = BpeTokenizer::load_from_file(&chosen_bpe).unwrap_or_else(|e| {
+                eprintln!("Error memuat tokenizer BPE '{chosen_bpe}': {e}");
+                std::process::exit(1);
+            });
+            println!(
+                "Loaded INT8 QuantizedDecoder '{mpath}' ({:.2} MB RAM, vocab={})",
+                (qdec.memory_bytes() as f64) / (1024.0 * 1024.0),
+                tok.vocab_size()
+            );
+            Some(GenerativeBundle::Safetensors {
+                decoder: qdec,
+                tokenizer: tok,
+            })
+        }
     } else {
         None
     };
@@ -311,9 +382,17 @@ fn main() {
 
     let engine = StatisticalRagEngine::new(&bm25, dense_bundle.as_ref().map(|(e, t)| (e, t)), 2026);
     let mut session = ChatSession::new();
-    if gen_bundle.is_some() {
-        session.history[0].content =
-            "Anda adalah Allstats AI, asisten statistik resmi Indonesia.".to_string();
+    match gen_bundle {
+        Some(GenerativeBundle::Gguf { .. }) => {
+            session.history[0].content =
+                "You are a helpful, accurate assistant. Answer clearly in the user's language."
+                    .to_string();
+        }
+        Some(GenerativeBundle::Safetensors { .. }) => {
+            session.history[0].content =
+                "Anda adalah Allstats AI, asisten statistik resmi Indonesia.".to_string();
+        }
+        None => {}
     }
     if init_scheme.is_some() {
         session.set_scheme_filter(init_scheme.clone());

@@ -44,15 +44,18 @@ DEFAULT_HF_SOURCES: List[Tuple[str, Optional[str], str]] = [
 
 CODE_HF_SOURCES: List[Tuple[str, Optional[str], str]] = [
     ("codeparrot/codeparrot-clean", None, "train"),
-    ("bigcode/the-stack-smol", None, "train"),
+    ("bigcode/the-stack-smol-xl", None, "train"),
 ]
 
 EDU_HF_SOURCES: List[Tuple[str, Optional[str], str]] = [
     ("HuggingFaceTB/smollm-corpus", "cosmopedia-v2", "train"),
     ("HuggingFaceTB/smollm-corpus", "fineweb-edu-dedup", "train"),
+    ("HuggingFaceFW/fineweb-edu", None, "train"),
 ]
 
 REASON_HF_SOURCES: List[Tuple[str, Optional[str], str]] = [
+    ("HuggingFaceTB/finemath", "finemath-4plus", "train"),
+    ("open-web-math/open-web-math", None, "train"),
     ("meta-math/MetaMathQA", None, "train"),
 ]
 
@@ -442,9 +445,11 @@ def _iter_local_jsonl_chunks(
 
 def _open_hf_dataset_pruned(load_dataset_fn: Any, repo: str, name: Optional[str], split: str, kind: str) -> Any:
     """Opens HF streaming dataset, pruning unused metadata columns when schema matches."""
-    col_map = {"text": ["text"], "edu": ["text"], "code": ["content"], "reasoning": ["query", "response"]}
+    if kind == "reasoning":
+        cols: Optional[List[str]] = ["query", "response"] if "metamath" in repo.lower() else ["text"]
+    else:
+        cols = {"text": ["text"], "edu": ["text"], "code": ["content"]}.get(kind)
     kwargs: Dict[str, Any] = {"split": split, "streaming": True}
-    cols = col_map.get(kind)
     if cols:
         try:
             return load_dataset_fn(repo, name, columns=cols, **kwargs) if name else load_dataset_fn(repo, columns=cols, **kwargs)
@@ -539,14 +544,14 @@ def _iter_hf_source_chunks(
     target_split: str = "train",
     val_holdout_frac: float = 0.04,
     shard_rows_cache: Optional[Dict[str, int]] = None,
+    source_cursors: Optional[Dict[str, Dict[str, Any]]] = None,
+    interleave_batch: int = 24,
 ) -> Iterator[Tuple[int, int, int, int, str, List[bytes]]]:
-    """Streams chunks from HF datasets lazily; only imported when --no-hf is False."""
+    """Interleaves chunks round-robin across HF sources so secondary sources are never starved."""
     from datasets import load_dataset
 
-    for s_idx in range(start_source_idx, len(sources)):
+    def _single_source_iter(s_idx: int, skip_n: int, c0_first: int) -> Iterator[Tuple[int, int, int, int, str, List[bytes]]]:
         repo, name, split = sources[s_idx]
-        skip_n = start_doc_offset if s_idx == start_source_idx else 0
-        c0_first = start_chunk_idx if s_idx == start_source_idx else 0
         print(
             f"[Token Builder] Stream {kind} {s_idx + 1}/{len(sources)}: {repo} ({name or 'default'}, skip={skip_n:,})...",
             flush=True,
@@ -577,7 +582,7 @@ def _iter_hf_source_chunks(
                 txt = _extract_row_text(row, kind)
                 if kind == "code":
                     ok = is_clean_code_text(txt)
-                elif kind == "reasoning":
+                elif kind in ("reasoning", "edu"):
                     ok = is_clean_reasoning_text(txt)
                 else:
                     ok = is_clean_indonesian_text(txt)
@@ -586,7 +591,7 @@ def _iter_hf_source_chunks(
                     continue
 
                 txt_dig = _doc_text_digest(txt)
-                resuming_mid_doc = (s_idx == start_source_idx and doc_idx == skip_n and c0_first > 0)
+                resuming_mid_doc = (doc_idx == skip_n and c0_first > 0)
                 if not resuming_mid_doc and (txt_dig in other_split_seen or txt_dig in global_seen.digests):
                     c0_first = 0
                     continue
@@ -607,7 +612,50 @@ def _iter_hf_source_chunks(
                     yield (s_idx, 0, doc_idx, c_idx, chunks[c_idx], [txt_dig] if (c_idx == c0 and not resuming_mid_doc) else [])
                 c0_first = 0
         except Exception as exc:
-            print(f"  [Warn] Sumber {kind} {repo} terhenti ({exc}), lanjut sumber berikutnya...", flush=True)
+            print(f"  [Warn] Sumber {kind} {repo} terhenti ({exc}), lanjut sumber lainnya...", flush=True)
+
+    n_src = len(sources)
+    if n_src == 0:
+        return
+    slots: List[Optional[Iterator[Tuple[int, int, int, int, str, List[bytes]]]]] = []
+    for s_idx in range(n_src):
+        if source_cursors is not None and str(s_idx) in source_cursors:
+            cur = source_cursors[str(s_idx)]
+            if cur.get("exhausted"):
+                slots.append(None)
+                continue
+            sk = int(cur.get("doc_offset", 0))
+            c0 = int(cur.get("chunk_index", 0))
+        elif s_idx == start_source_idx:
+            sk = start_doc_offset
+            c0 = start_chunk_idx
+        elif source_cursors is None and s_idx < start_source_idx:
+            slots.append(None)
+            continue
+        else:
+            sk = 0
+            c0 = 0
+        slots.append(_single_source_iter(s_idx, sk, c0))
+
+    rr_idx = start_source_idx % n_src if n_src > 1 else 0
+    batch_lim = max(1, interleave_batch)
+    while any(s is not None for s in slots):
+        for offset in range(n_src):
+            cur_idx = (rr_idx + offset) % n_src
+            it = slots[cur_idx]
+            if it is None:
+                continue
+            emitted = 0
+            while emitted < batch_lim:
+                try:
+                    yield next(it)
+                    emitted += 1
+                except StopIteration:
+                    slots[cur_idx] = None
+                    if source_cursors is not None:
+                        source_cursors.setdefault(str(cur_idx), {})["exhausted"] = True
+                    break
+        rr_idx = (rr_idx + 1) % n_src
 
 
 def _validate_resume_config(
@@ -661,7 +709,7 @@ def _validate_resume_config(
 
 
 def _build_sources_manifest(args: argparse.Namespace, off_main: Optional[Path], bps_path: Optional[Path], bps_val_path: Optional[Path]) -> Dict[str, Any]:
-    id_sources = DEFAULT_HF_SOURCES[:1] if args.preset == "midtrain" else DEFAULT_HF_SOURCES
+    id_sources = DEFAULT_HF_SOURCES[:2] if args.preset in ("midtrain", "stats") else DEFAULT_HF_SOURCES
     return {
         "id": [str(off_main)] if args.no_hf and off_main else [[r, n, s] for r, n, s in id_sources],
         "bps": str(bps_path) if (args.bps_ratio > 0.0 and bps_path) else None,
@@ -849,7 +897,10 @@ def build_streaming_tokens(args: argparse.Namespace) -> None:
     if loaded_val is not None:
         val_state = loaded_val
         val_state["target_tokens"] = int(args.val_tokens)
-        val_state.setdefault("streams", {}).setdefault("hf_val_code", _default_stream_state())
+        val_streams = val_state.setdefault("streams", {})
+        val_streams.setdefault("hf_val_code", _default_stream_state())
+        val_streams.setdefault("hf_val_edu", _default_stream_state())
+        val_streams.setdefault("hf_val_reasoning", _default_stream_state())
     else:
         val_state = {
             **expected_cfg,
@@ -860,6 +911,8 @@ def build_streaming_tokens(args: argparse.Namespace) -> None:
                 "bps_val": _default_stream_state(),
                 "offline_val": _default_stream_state(),
                 "hf_val_code": _default_stream_state(),
+                "hf_val_edu": _default_stream_state(),
+                "hf_val_reasoning": _default_stream_state(),
                 "hf_val": _default_stream_state(),
             },
             "val_insufficient": False,
@@ -998,23 +1051,30 @@ def build_streaming_tokens(args: argparse.Namespace) -> None:
                             int(args.val_tokens),
                         ))
                 if not args.no_hf:
-                    if float(args.code_ratio) > 0.0:
-                        vs_code = val_state["streams"]["hf_val_code"]
-                        code_val_cap = min(300_000, max(1, int(round(int(args.val_tokens) * float(args.code_ratio)))))
-                        if not vs_code.get("exhausted") and int(vs_code["tokens_written"]) < code_val_cap:
-                            val_sources.append((
-                                "hf_val_code",
-                                _iter_hf_source_chunks(
-                                    CODE_HF_SOURCES, "code", args.max_chars_per_doc,
-                                    int(vs_code["source_index"]), int(vs_code["doc_offset"]), int(vs_code["chunk_index"]),
-                                    global_seen=val_seen, other_split_seen=known_train_digests, target_split="validation",
-                                    shard_rows_cache=vs_code.setdefault("shard_rows", {}),
-                                ),
-                                code_val_cap,
-                            ))
+                    for v_key, v_ratio, v_srcs, v_kind in (
+                        ("hf_val_code", float(args.code_ratio), CODE_HF_SOURCES, "code"),
+                        ("hf_val_edu", float(args.edu_ratio), EDU_HF_SOURCES, "edu"),
+                        ("hf_val_reasoning", float(args.reasoning_ratio), REASON_HF_SOURCES, "reasoning"),
+                    ):
+                        if v_ratio > 0.0:
+                            vs_aux = val_state["streams"][v_key]
+                            aux_cap = min(350_000, max(1, int(round(int(args.val_tokens) * v_ratio))))
+                            if not vs_aux.get("exhausted") and int(vs_aux["tokens_written"]) < aux_cap:
+                                val_sources.append((
+                                    v_key,
+                                    _iter_hf_source_chunks(
+                                        v_srcs, v_kind, args.max_chars_per_doc,
+                                        int(vs_aux["source_index"]), int(vs_aux["doc_offset"]), int(vs_aux["chunk_index"]),
+                                        global_seen=val_seen, other_split_seen=known_train_digests, target_split="validation",
+                                        shard_rows_cache=vs_aux.setdefault("shard_rows", {}),
+                                        source_cursors=vs_aux.setdefault("source_cursors", {}),
+                                        interleave_batch=8,
+                                    ),
+                                    aux_cap,
+                                ))
                     vs_hf = val_state["streams"]["hf_val"]
                     if not vs_hf.get("exhausted"):
-                        id_srcs = DEFAULT_HF_SOURCES[:1] if args.preset == "midtrain" else DEFAULT_HF_SOURCES
+                        id_srcs = DEFAULT_HF_SOURCES[:2] if args.preset in ("midtrain", "stats") else DEFAULT_HF_SOURCES
                         val_sources.append((
                             "hf_val",
                             _iter_hf_source_chunks(
@@ -1022,6 +1082,8 @@ def build_streaming_tokens(args: argparse.Namespace) -> None:
                                 int(vs_hf["source_index"]), int(vs_hf["doc_offset"]), int(vs_hf["chunk_index"]),
                                 global_seen=val_seen, other_split_seen=known_train_digests, target_split="validation",
                                 shard_rows_cache=vs_hf.setdefault("shard_rows", {}),
+                                source_cursors=vs_hf.setdefault("source_cursors", {}),
+                                interleave_batch=12,
                             ),
                             int(args.val_tokens),
                         ))
@@ -1052,6 +1114,11 @@ def build_streaming_tokens(args: argparse.Namespace) -> None:
                             vs["doc_offset"] = d_off
                             vs["chunk_index"] = c_i + 1
                             vs["tokens_written"] = int(vs["tokens_written"]) + len(seq)
+                            if "source_cursors" in vs:
+                                sc = vs["source_cursors"].setdefault(str(s_i), {})
+                                sc["doc_offset"] = d_off
+                                sc["chunk_index"] = c_i + 1
+                                sc["exhausted"] = False
                         if len(val_buf) >= 65536:
                             flush_all(tf, vf, force_state=True)
                         now_v = time.perf_counter()
@@ -1118,7 +1185,7 @@ def build_streaming_tokens(args: argparse.Namespace) -> None:
                         other_split_seen=val_seen.digests, global_seen=train_seen,
                     )
                 hf_map = {
-                    "id": (DEFAULT_HF_SOURCES[:1] if args.preset == "midtrain" else DEFAULT_HF_SOURCES, "text"),
+                    "id": (DEFAULT_HF_SOURCES[:2] if args.preset in ("midtrain", "stats") else DEFAULT_HF_SOURCES, "text"),
                     "code": (CODE_HF_SOURCES, "code"),
                     "edu": (EDU_HF_SOURCES, "edu"),
                     "reasoning": (REASON_HF_SOURCES, "reasoning"),
@@ -1128,6 +1195,7 @@ def build_streaming_tokens(args: argparse.Namespace) -> None:
                     srcs, knd, args.max_chars_per_doc, s_idx, d_off, c_idx,
                     global_seen=train_seen, other_split_seen=val_seen.digests, target_split="train",
                     shard_rows_cache=st.setdefault("shard_rows", {}),
+                    source_cursors=st.setdefault("source_cursors", {}),
                 )
 
             active_streams: Dict[str, Dict[str, Any]] = {}
@@ -1213,6 +1281,11 @@ def build_streaming_tokens(args: argparse.Namespace) -> None:
                 st["doc_offset"] = d_off
                 st["chunk_index"] = c_i + 1
                 st["tokens_written"] = int(st["tokens_written"]) + len(seq)
+                if "source_cursors" in st:
+                    sc = st["source_cursors"].setdefault(str(s_i), {})
+                    sc["doc_offset"] = d_off
+                    sc["chunk_index"] = c_i + 1
+                    sc["exhausted"] = False
 
                 # Keep backward-compatible top-level counters in sync.
                 top_key_map = {
@@ -1254,6 +1327,11 @@ def build_streaming_tokens(args: argparse.Namespace) -> None:
                 raise RuntimeError("Zero train tokens produced from configured sources.")
 
             flush_all(tf, vf, force_state=True)
+            for _fh in (tf, vf):
+                try:
+                    os.fsync(_fh.fileno())
+                except OSError:
+                    pass
             train_done = int(train_state["tokens_written"]) >= int(args.target_tokens)
             val_done = bool(val_state.get("val_completed"))
             train_state["train_completed"] = train_done
@@ -1282,10 +1360,10 @@ def build_streaming_tokens(args: argparse.Namespace) -> None:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Allstats Streaming Binary Token Builder (uint16/uint32)")
-    parser.add_argument("--preset", choices=["pretrain", "midtrain"], default="pretrain")
+    parser.add_argument("--preset", choices=["pretrain", "midtrain", "stats"], default="pretrain")
     parser.add_argument("--tokenizer", default="checkpoints/bpe_v0.2.json")
     parser.add_argument("--out-dir", default="data/pretrain_tokens")
-    parser.add_argument("--target-tokens", type=int, default=0, help="0 uses preset default (2.2B pretrain / 1.2B midtrain)")
+    parser.add_argument("--target-tokens", type=int, default=0, help="0 uses preset default (2.2B pretrain / 1.2B midtrain / 350M stats)")
     parser.add_argument("--val-tokens", type=int, default=2_000_000)
     parser.add_argument("--bps-jsonl", default=None, help="BPS train JSONL (defaults to data/processed/allstats_v0.2/train.jsonl)")
     parser.add_argument("--bps-val-jsonl", default=None, help="BPS validation JSONL (defaults to data/processed/allstats_v0.2/validation.jsonl if present)")
@@ -1316,6 +1394,17 @@ def main() -> None:
             args.reasoning_ratio = 0.12
         if args.code_ratio < 0:
             args.code_ratio = 0.15
+    elif args.preset == "stats":
+        if args.target_tokens <= 0:
+            args.target_tokens = 350_000_000
+        if args.bps_ratio < 0:
+            args.bps_ratio = 0.45
+        if args.edu_ratio < 0:
+            args.edu_ratio = 0.15
+        if args.reasoning_ratio < 0:
+            args.reasoning_ratio = 0.15
+        if args.code_ratio < 0:
+            args.code_ratio = 0.05
     else:
         if args.target_tokens <= 0:
             args.target_tokens = 2_200_000_000
@@ -1332,3 +1421,7 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
+    # Pastikan stdout/stderr ter-flush penuh lalu keluar segera tanpa tersangkut atexit/GC thread streaming HuggingFace.
+    sys.stdout.flush()
+    sys.stderr.flush()
+    os._exit(0)

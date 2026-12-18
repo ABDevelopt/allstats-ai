@@ -424,7 +424,7 @@ pub(crate) fn causal_attention_cached_into(
     layer_cache: &LayerKvCache,
     t_new: usize,
     start_pos: usize,
-    d_model: usize,
+    _d_model: usize,
     n_heads: usize,
     head_dim: usize,
     scale: f32,
@@ -432,6 +432,9 @@ pub(crate) fn causal_attention_cached_into(
     scores_buf: &mut Vec<f32>,
 ) {
     let total_len = layer_cache.seq_len;
+    let n_kv_heads = layer_cache.n_heads.max(1);
+    let kv_group = (n_heads / n_kv_heads).max(1);
+    let q_stride = n_heads * head_dim;
     attn_out.fill(0.0);
     if scores_buf.len() < total_len {
         scores_buf.resize(total_len, 0.0);
@@ -440,13 +443,14 @@ pub(crate) fn causal_attention_cached_into(
     for t in 0..t_new {
         let abs_pos = start_pos + t;
         for head in 0..n_heads {
-            let q_off = (t * n_heads + head) * head_dim;
+            let kv_head = head / kv_group;
+            let q_off = t * q_stride + head * head_dim;
             let q_vec = &q[q_off..q_off + head_dim];
 
             let valid_k = abs_pos + 1;
             let mut max_s = f32::NEG_INFINITY;
             for (kp, score_slot) in scores.iter_mut().take(valid_k).enumerate() {
-                let k_off = (kp * n_heads + head) * head_dim;
+                let k_off = (kp * n_kv_heads + kv_head) * head_dim;
                 let k_vec = &layer_cache.k[k_off..k_off + head_dim];
                 let s = dot_f32(q_vec, k_vec) * scale;
                 *score_slot = s;
@@ -463,10 +467,10 @@ pub(crate) fn causal_attention_cached_into(
             }
             let inv_sum = 1.0_f32 / sum_exp.max(1e-12);
 
-            let out_off = t * d_model + head * head_dim;
+            let out_off = t * q_stride + head * head_dim;
             let dst = &mut attn_out[out_off..out_off + head_dim];
             for (kp, &w_raw) in scores.iter().take(valid_k).enumerate() {
-                let v_off = (kp * n_heads + head) * head_dim;
+                let v_off = (kp * n_kv_heads + kv_head) * head_dim;
                 let v_vec = &layer_cache.v[v_off..v_off + head_dim];
                 axpy_f32(dst, w_raw * inv_sum, v_vec);
             }
@@ -551,6 +555,63 @@ fn swiglu_2d(x: &[f32], rows: usize, ffn: &SwiGluFfn) -> Vec<f32> {
     linear_2d(&g, rows, &ffn.w_down)
 }
 
+pub(crate) fn rms_norm_rows_inplace(
+    x: &mut [f32],
+    rows: usize,
+    dim: usize,
+    gamma: &[f32],
+    eps: f32,
+) {
+    for r in 0..rows {
+        let row = &mut x[r * dim..(r + 1) * dim];
+        let sq = dot_f32(row, row);
+        let inv_rms = 1.0_f32 / ((sq / (dim as f32)) + eps).sqrt();
+        for (xr, &g) in row.iter_mut().zip(gamma.iter()) {
+            *xr *= inv_rms * g;
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn apply_rope_mode_2d(
+    buf: &mut [f32],
+    t_new: usize,
+    n_heads: usize,
+    head_dim: usize,
+    half: usize,
+    cos: &Tensor,
+    sin: &Tensor,
+    start_pos: usize,
+    neox: bool,
+) {
+    for t in 0..t_new {
+        let freq_off = (start_pos + t) * half;
+        for h in 0..n_heads {
+            let off = (t * n_heads + h) * head_dim;
+            if neox {
+                for j in 0..half {
+                    let c = cos.data[freq_off + j];
+                    let s = sin.data[freq_off + j];
+                    let x0 = buf[off + j];
+                    let x1 = buf[off + half + j];
+                    buf[off + j] = x0 * c - x1 * s;
+                    buf[off + half + j] = x0 * s + x1 * c;
+                }
+            } else {
+                for j in 0..half {
+                    let c = cos.data[freq_off + j];
+                    let s = sin.data[freq_off + j];
+                    let i0 = off + 2 * j;
+                    let x0 = buf[i0];
+                    let x1 = buf[i0 + 1];
+                    buf[i0] = x0 * c - x1 * s;
+                    buf[i0 + 1] = x0 * s + x1 * c;
+                }
+            }
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn apply_rope_2d(
     buf: &mut [f32],
@@ -562,18 +623,7 @@ pub(crate) fn apply_rope_2d(
     sin: &Tensor,
     start_pos: usize,
 ) {
-    for t in 0..t_new {
-        let freq_off = (start_pos + t) * half;
-        for h in 0..n_heads {
-            let off = (t * n_heads + h) * head_dim;
-            for j in 0..half {
-                let c = cos.data[freq_off + j];
-                let s = sin.data[freq_off + j];
-                let x0 = buf[off + j];
-                let x1 = buf[off + half + j];
-                buf[off + j] = x0 * c - x1 * s;
-                buf[off + half + j] = x0 * s + x1 * c;
-            }
-        }
-    }
+    apply_rope_mode_2d(
+        buf, t_new, n_heads, head_dim, half, cos, sin, start_pos, true,
+    );
 }
