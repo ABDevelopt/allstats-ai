@@ -217,6 +217,339 @@ def _resolve_canonical_split(
     return _normalize_split(raw_split, fam_id, val_ratio), fam_id
 
 
+def _emit_stat_sft_rows(
+    sft_rows: List[Dict[str, Any]],
+    *,
+    doc_id: str,
+    fam_id: str,
+    split: str,
+    version: str,
+    dom: str,
+    ind: str,
+    ent_desc: str,
+    cat_desc: str,
+    unit: str,
+    ctx_header: str,
+    p1: str,
+    v1: Decimal,
+    p2: str,
+    v2: Decimal,
+    n_periods: int,
+    avg: Decimal,
+    total_sum: Optional[Decimal],
+    digest: str,
+    extra_avg_note: str = "",
+) -> None:
+    diff = v2 - v1
+    is_pct = _is_percentage_unit(unit)
+    u_str = f" {unit}" if unit else ""
+    v1_str = _fmt_decimal(v1)
+    v2_str = _fmt_decimal(v2)
+    diff_signed_str = _fmt_signed_decimal(diff)
+    avg_str = _fmt_decimal(avg)
+
+    pct_json: Any = None
+    if abs(v1) > Decimal("1e-12"):
+        rel_pct = ((diff / abs(v1)) * Decimal(100)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+        rel_pct_signed = _fmt_signed_decimal(rel_pct)
+        pct_json = _json_number(rel_pct)
+        if is_pct:
+            pct_step = (
+                f"3. Perubahan relatif (%) = ({diff_signed_str} / {_fmt_decimal(abs(v1))}) x 100% = {rel_pct_signed}% "
+                f"(sedangkan selisih absolutnya adalah {diff_signed_str} poin persentase)."
+            )
+        else:
+            pct_step = f"3. Persentase perubahan = ({diff_signed_str} / {_fmt_decimal(abs(v1))}) x 100% = {rel_pct_signed}%."
+    elif is_pct:
+        pct_step = (
+            f"3. Nilai dasar nol sehingga perubahan relatif (%) tidak terdefinisi "
+            f"(selisih absolutnya {diff_signed_str} poin persentase)."
+        )
+    else:
+        pct_step = "3. Nilai dasar nol sehingga persentase perubahan tidak dihitung."
+
+    if is_pct:
+        diff_step_lbl = "2. Selisih (poin persentase)"
+        q_ask = (
+            f"Hitung selisih (dalam poin persentase), perubahan relatif (%), dan rata-rata "
+            f"dari {p1} ke {p2} langkah demi langkah, lalu sertakan ID dokumen."
+        )
+        diff_res_str = f"{diff_signed_str} poin persentase"
+    else:
+        diff_step_lbl = "2. Selisih perubahan"
+        q_ask = (
+            f"Hitung selisih dan persentase perubahan dari {p1} ke {p2} beserta rata-ratanya "
+            f"langkah demi langkah, lalu sertakan ID dokumen."
+        )
+        diff_res_str = f"{diff_signed_str}{u_str}"
+
+    if total_sum is not None:
+        avg_step = f"4. Rata-rata {n_periods} periode = {_fmt_decimal(total_sum)} / {n_periods} = {avg_str}{u_str}. [{doc_id}]"
+    else:
+        avg_step = f"4. Rata-rata selama {n_periods} periode terakhir = {avg_str}{u_str}{extra_avg_note}. [{doc_id}]"
+
+    q_cot = f"{ctx_header}\n\n{q_ask}"
+    a_cot = (
+        f"Langkah perhitungan:\n"
+        f"1. Nilai awal ({p1}) = {v1_str}{u_str}, nilai akhir ({p2}) = {v2_str}{u_str}.\n"
+        f"{diff_step_lbl} = {v2_str} - {v1_str} = {diff_res_str}.\n"
+        f"{pct_step}\n"
+        f"{avg_step}"
+    )
+    sft_rows.append(
+        {
+            "messages": [
+                {"role": "system", "content": SYS_PROMPT},
+                {"role": "user", "content": q_cot},
+                {"role": "assistant", "content": a_cot},
+            ],
+            "source": "bps_stat_cot",
+            "category": "reasoning",
+            "lang": "id",
+            "source_document_id": doc_id,
+            "family_id": fam_id,
+            "split": split,
+            "version": version,
+        }
+    )
+
+    if int(digest[:4], 16) % 2 == 0:
+        if is_pct:
+            q_json = (
+                f"{ctx_header}\n\n"
+                f"Jawab HANYA dalam format JSON valid dengan key `indikator`, `entitas`, `kategori`, "
+                f"`periode_terakhir`, `nilai_terakhir`, `selisih_poin_persentase`, `perubahan_relatif_persen`, dan `sumber_id`."
+            )
+            payload_json = {
+                "indikator": ind,
+                "entitas": ent_desc,
+                "kategori": cat_desc,
+                "periode_terakhir": p2,
+                "nilai_terakhir": _json_number(v2),
+                "selisih_poin_persentase": _json_number(diff),
+                "perubahan_relatif_persen": pct_json,
+                "sumber_id": doc_id,
+            }
+        else:
+            q_json = (
+                f"{ctx_header}\n\n"
+                f"Jawab HANYA dalam format JSON valid dengan key `indikator`, `entitas`, `kategori`, "
+                f"`periode_terakhir`, `nilai_terakhir`, `perubahan_persen`, dan `sumber_id`."
+            )
+            payload_json = {
+                "indikator": ind,
+                "entitas": ent_desc,
+                "kategori": cat_desc,
+                "periode_terakhir": p2,
+                "nilai_terakhir": _json_number(v2),
+                "perubahan_persen": pct_json,
+                "sumber_id": doc_id,
+            }
+        sft_rows.append(
+            {
+                "messages": [
+                    {"role": "system", "content": SYS_PROMPT},
+                    {"role": "user", "content": q_json},
+                    {"role": "assistant", "content": json.dumps(payload_json, ensure_ascii=False)},
+                ],
+                "source": "bps_json_ifeval",
+                "category": "bps",
+                "lang": "id",
+                "source_document_id": doc_id,
+                "family_id": fam_id,
+                "split": split,
+                "version": version,
+            }
+        )
+
+
+def _format_ontology_sft_row(
+    r: Dict[str, Any],
+    manifest_version: str,
+    val_ratio: float = 0.05,
+    doc_map: Optional[Dict[str, Tuple[str, str]]] = None,
+    fam_map: Optional[Dict[str, str]] = None,
+    explicit_split: Optional[str] = None,
+) -> Optional[Dict[str, Any]]:
+    txt = str(r.get("text") or "").strip()
+    if len(txt) < 40:
+        return None
+    doc_id = str(r.get("document_id") or "").strip()
+    if not doc_id:
+        doc_id = f"bps_ont:{_deterministic_digest(txt, digest_size=8)}"
+    raw_fam = str(r.get("family_id") or "").strip() or f"ont:{doc_id}"
+    split, fam_id = _resolve_canonical_split(
+        explicit_split or r.get("split"), doc_id, raw_fam, val_ratio, doc_map, fam_map
+    )
+    version = str(r.get("version") or manifest_version or "1.0.0").strip()
+
+    ind = str(r.get("indicator") or r.get("scheme") or "konsep statistik BPS").strip()
+    scheme = str(r.get("scheme") or "bps").strip()
+    code_val = str(r.get("code") or "-").strip()
+    source_lbl = str(r.get("source") or "BPS").strip()
+
+    ctx_block = (
+        f"Konteks:\n"
+        f"ID Dokumen: {doc_id}\n"
+        f"Konsep: {ind}\n"
+        f"Skema: {scheme} (kode: {code_val})\n"
+        f"Sumber: {source_lbl}\n"
+        f"Uraian: {txt}"
+    )
+
+    mode = int(hashlib.blake2b(doc_id.encode("utf-8"), digest_size=2).hexdigest(), 16) % 3
+    if mode == 0:
+        q = (
+            f"{ctx_block}\n\n"
+            f"Keluarkan HANYA objek JSON valid (tanpa teks tambahan) berisi key `konsep`, `skema`, `ringkasan`, dan `sumber_id`."
+        )
+        ans_obj = {
+            "konsep": ind,
+            "skema": scheme,
+            "ringkasan": _truncate_at_boundary(txt, 240),
+            "sumber_id": doc_id,
+        }
+        a = json.dumps(ans_obj, ensure_ascii=False)
+    elif mode == 1:
+        q = (
+            f"{ctx_block}\n\n"
+            f"Susun ringkasan konsep `{ind}` dalam bentuk daftar bernomor tepat 3 poin (1., 2., 3.)."
+        )
+        a = (
+            f"1. Topik/Konsep: {ind} (skema {scheme}, kode {code_val}).\n"
+            f"2. Keterangan resmi: {txt}\n"
+            f"3. Rujukan dokumentasi: [{doc_id}]."
+        )
+    else:
+        sents = _split_sentences(txt)
+        first_sent = (sents[0] if sents else txt).rstrip(".")
+        q = (
+            f"{ctx_block}\n\n"
+            f"Jelaskan secara ringkas dalam maksimal 2 kalimat dan wajib akhiri dengan ID sumber `{doc_id}`."
+        )
+        a = f"{first_sent}. Keterangan ini berasal dari dokumentasi resmi {source_lbl}. [{doc_id}]"
+
+    return {
+        "messages": [
+            {"role": "system", "content": SYS_PROMPT},
+            {"role": "user", "content": q},
+            {"role": "assistant", "content": a},
+        ],
+        "source": "bps_ont_ifeval",
+        "category": "bps",
+        "lang": "id",
+        "source_document_id": doc_id,
+        "family_id": fam_id,
+        "split": split,
+        "version": version,
+    }
+
+
+_PROC_REASON_NUM_RE = re.compile(
+    r"Nilai periode (.+?) sebesar (-?\d+(?:\.\d+)?).*? dan periode (.+?) sebesar (-?\d+(?:\.\d+)?).*?"
+    r"Rata-rata selama (\d+) periode terakhir adalah (-?\d+(?:\.\d+)?).*?"
+    r"nilai tertinggi pada (.+?) \((-?\d+(?:\.\d+)?).*?\).*?"
+    r"terendah pada (.+?) \((-?\d+(?:\.\d+)?)"
+)
+_ONTOLOGY_SCHEMES = frozenset(
+    {"msind", "mskeg", "msvar", "sirusa", "sdsn", "sdsn_klasifikasi", "kbji2026", "kbli2025", "bps_indikator"}
+)
+
+
+def build_from_processed_corpus(
+    corpus_dir: Path,
+    max_facts: int,
+    max_ifeval: int,
+    seed: int,
+) -> List[Dict[str, Any]]:
+    """Derive BPS reasoning CoT & IFEval SFT directly from split train/validation corpus JSONLs."""
+    sft_rows: List[Dict[str, Any]] = []
+    ont_candidates: List[Tuple[str, Dict[str, Any]]] = []
+    n_reason = 0
+
+    for split_name in ("train", "validation"):
+        p = corpus_dir / f"{split_name}.jsonl"
+        if not p.is_file():
+            continue
+        with p.open("r", encoding="utf-8") as f:
+            for line in f:
+                s = line.strip()
+                if not s:
+                    continue
+                rec = json.loads(s)
+                if not isinstance(rec, dict):
+                    continue
+                scheme = str(rec.get("scheme") or "").strip()
+                if scheme == "bps_reasoning" and (max_facts <= 0 or n_reason < max_facts):
+                    txt = str(rec.get("text") or "").strip()
+                    m = _PROC_REASON_NUM_RE.search(txt)
+                    if not m:
+                        continue
+                    p1, v1_s, p2, v2_s, n_s, avg_s, pmax, vmax_s, pmin, vmin_s = m.groups()
+                    dom = str(rec.get("region_name") or "BPS").strip()
+                    ind = str(rec.get("indicator") or "Indikator BPS").strip()
+                    ent_desc = str(rec.get("region_name") or "Indonesia").strip()
+                    cat_desc = str(rec.get("topic") or "Umum").strip()
+                    v1 = _parse_finite_decimal(v1_s)
+                    v2 = _parse_finite_decimal(v2_s)
+                    avg = _parse_finite_decimal(avg_s)
+                    if v1 is None or v2 is None or avg is None:
+                        continue
+                    doc_id = str(rec.get("document_id") or f"bps_reason:{_deterministic_digest(txt, digest_size=8)}").strip()
+                    fam_id = str(rec.get("family_id") or f"corpus:{doc_id}").strip()
+                    unit = str(rec.get("unit") or "").strip()
+                    source_lbl = str(rec.get("source") or f"BPS Tabel Dinamis ({dom})").strip()
+                    ref_period = str(rec.get("reference_period") or f"{p1}..{p2}").strip()
+                    u_str = f" {unit}" if unit else ""
+                    ctx_header = (
+                        f"Konteks Data Resmi BPS:\n"
+                        f"- Indikator: {ind}\n"
+                        f"- Domain: {dom}\n"
+                        f"- Entitas: {ent_desc}\n"
+                        f"- Kategori: {cat_desc}\n"
+                        f"- Satuan: {unit if unit else 'tanpa satuan'}\n"
+                        f"- Periode: {ref_period} ({p1}={v1_s}{u_str}; {p2}={v2_s}{u_str})\n"
+                        f"- Rata-rata {n_s} periode: {avg_s}{u_str} (tertinggi {pmax}={vmax_s}{u_str}; terendah {pmin}={vmin_s}{u_str})\n"
+                        f"- Sumber: {source_lbl}\n"
+                        f"- ID Dokumen: {doc_id}"
+                    )
+                    digest = _deterministic_digest(doc_id, digest_size=10)
+                    _emit_stat_sft_rows(
+                        sft_rows,
+                        doc_id=doc_id,
+                        fam_id=fam_id,
+                        split=split_name,
+                        version="1.0.0",
+                        dom=dom,
+                        ind=ind,
+                        ent_desc=ent_desc,
+                        cat_desc=cat_desc,
+                        unit=unit,
+                        ctx_header=ctx_header,
+                        p1=p1,
+                        v1=v1,
+                        p2=p2,
+                        v2=v2,
+                        n_periods=max(2, int(n_s)),
+                        avg=avg,
+                        total_sum=None,
+                        digest=digest,
+                        extra_avg_note=f" (tertinggi pada {pmax}: {vmax_s}{u_str}; terendah pada {pmin}: {vmin_s}{u_str})",
+                    )
+                    n_reason += 1
+                elif scheme in _ONTOLOGY_SCHEMES:
+                    ont_candidates.append((split_name, rec))
+
+    rng = random.Random(seed)
+    rng.shuffle(ont_candidates)
+    chosen_ont = ont_candidates[:max_ifeval] if max_ifeval > 0 else ont_candidates
+    for split_name, rec in chosen_ont:
+        row = _format_ontology_sft_row(rec, manifest_version="1.0.0", explicit_split=split_name)
+        if row is not None:
+            sft_rows.append(row)
+    return sft_rows
+
+
 def build_from_dynamic_facts(
     facts_path: Path,
     max_facts: int,
@@ -310,31 +643,18 @@ def build_from_dynamic_facts(
             total_sum_str = _fmt_decimal(total_sum)
             avg_str = _fmt_decimal(avg)
 
-            pct_json: Any = None
+            pct_step = ""
             if abs(v1) > Decimal("1e-12"):
                 rel_pct = ((diff / abs(v1)) * Decimal(100)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
                 rel_pct_signed = _fmt_signed_decimal(rel_pct)
-                pct_json = _json_number(rel_pct)
                 if is_pct:
-                    pct_step = (
-                        f"3. Perubahan relatif (%) = ({diff_signed_str} / { _fmt_decimal(abs(v1)) }) x 100% = {rel_pct_signed}% "
-                        f"(sedangkan selisih absolutnya adalah {diff_signed_str} poin persentase)."
-                    )
                     diff_phrase = f"{diff_signed_str} poin persentase (perubahan relatif {rel_pct_signed}%)"
                 else:
-                    pct_step = (
-                        f"3. Persentase perubahan = ({diff_signed_str} / {_fmt_decimal(abs(v1))}) x 100% = {rel_pct_signed}%."
-                    )
                     diff_phrase = f"{diff_signed_str}{u_str} (perubahan relatif {rel_pct_signed}%)"
             else:
                 if is_pct:
-                    pct_step = (
-                        f"3. Nilai dasar nol sehingga perubahan relatif (%) tidak terdefinisi "
-                        f"(selisih absolutnya {diff_signed_str} poin persentase)."
-                    )
                     diff_phrase = f"{diff_signed_str} poin persentase"
                 else:
-                    pct_step = "3. Nilai dasar nol sehingga persentase perubahan tidak dihitung."
                     diff_phrase = f"{diff_signed_str}{u_str}"
 
             digest = _deterministic_digest(
@@ -398,97 +718,27 @@ def build_from_dynamic_facts(
                 f"- Sumber: {source_lbl}\n"
                 f"- ID Dokumen: {doc_id}"
             )
-
-            # SFT 1: Step-by-step reasoning CoT
-            if is_pct:
-                diff_step_lbl = "2. Selisih (poin persentase)"
-                q_ask = (
-                    f"Hitung selisih (dalam poin persentase), perubahan relatif (%), dan rata-rata "
-                    f"dari {p1} ke {p2} langkah demi langkah, lalu sertakan ID dokumen."
-                )
-                diff_res_str = f"{diff_signed_str} poin persentase"
-            else:
-                diff_step_lbl = "2. Selisih perubahan"
-                q_ask = (
-                    f"Hitung selisih dan persentase perubahan dari {p1} ke {p2} beserta rata-ratanya "
-                    f"langkah demi langkah, lalu sertakan ID dokumen."
-                )
-                diff_res_str = f"{diff_signed_str}{u_str}"
-
-            q_cot = f"{ctx_header}\n\n{q_ask}"
-            a_cot = (
-                f"Langkah perhitungan:\n"
-                f"1. Nilai awal ({p1}) = {v1_str}{u_str}, nilai akhir ({p2}) = {v2_str}{u_str}.\n"
-                f"{diff_step_lbl} = {v2_str} - {v1_str} = {diff_res_str}.\n"
-                f"{pct_step}\n"
-                f"4. Rata-rata {len(dec_pts)} periode = {total_sum_str} / {len(dec_pts)} = {avg_str}{u_str}. [{doc_id}]"
+            _emit_stat_sft_rows(
+                sft_rows,
+                doc_id=doc_id,
+                fam_id=fam_id,
+                split=split,
+                version=version,
+                dom=dom,
+                ind=ind,
+                ent_desc=ent_desc,
+                cat_desc=cat_desc,
+                unit=unit,
+                ctx_header=ctx_header,
+                p1=p1,
+                v1=v1,
+                p2=p2,
+                v2=v2,
+                n_periods=len(dec_pts),
+                avg=avg,
+                total_sum=total_sum,
+                digest=digest,
             )
-            sft_rows.append(
-                {
-                    "messages": [
-                        {"role": "system", "content": SYS_PROMPT},
-                        {"role": "user", "content": q_cot},
-                        {"role": "assistant", "content": a_cot},
-                    ],
-                    "source": "bps_stat_cot",
-                    "category": "reasoning",
-                    "lang": "id",
-                    "source_document_id": doc_id,
-                    "family_id": fam_id,
-                    "split": split,
-                    "version": version,
-                }
-            )
-
-            # SFT 2: Strict IFEval JSON formatting (deterministic hash parity)
-            if int(digest[:4], 16) % 2 == 0:
-                if is_pct:
-                    q_json = (
-                        f"{ctx_header}\n\n"
-                        f"Jawab HANYA dalam format JSON valid dengan key `indikator`, `entitas`, `kategori`, "
-                        f"`periode_terakhir`, `nilai_terakhir`, `selisih_poin_persentase`, `perubahan_relatif_persen`, dan `sumber_id`."
-                    )
-                    payload_json = {
-                        "indikator": ind,
-                        "entitas": ent_desc,
-                        "kategori": cat_desc,
-                        "periode_terakhir": p2,
-                        "nilai_terakhir": _json_number(v2),
-                        "selisih_poin_persentase": _json_number(diff),
-                        "perubahan_relatif_persen": pct_json,
-                        "sumber_id": doc_id,
-                    }
-                else:
-                    q_json = (
-                        f"{ctx_header}\n\n"
-                        f"Jawab HANYA dalam format JSON valid dengan key `indikator`, `entitas`, `kategori`, "
-                        f"`periode_terakhir`, `nilai_terakhir`, `perubahan_persen`, dan `sumber_id`."
-                    )
-                    payload_json = {
-                        "indikator": ind,
-                        "entitas": ent_desc,
-                        "kategori": cat_desc,
-                        "periode_terakhir": p2,
-                        "nilai_terakhir": _json_number(v2),
-                        "perubahan_persen": pct_json,
-                        "sumber_id": doc_id,
-                    }
-                sft_rows.append(
-                    {
-                        "messages": [
-                            {"role": "system", "content": SYS_PROMPT},
-                            {"role": "user", "content": q_json},
-                            {"role": "assistant", "content": json.dumps(payload_json, ensure_ascii=False)},
-                        ],
-                        "source": "bps_json_ifeval",
-                        "category": "bps",
-                        "lang": "id",
-                        "source_document_id": doc_id,
-                        "family_id": fam_id,
-                        "split": split,
-                        "version": version,
-                    }
-                )
 
     return raw_recs, sft_rows
 
@@ -517,82 +767,12 @@ def build_ifeval_from_ontology(
     rng.shuffle(recs)
     chosen = recs[:max_items] if max_items > 0 else recs
     sft_rows: List[Dict[str, Any]] = []
-
     for r in chosen:
-        txt = str(r.get("text") or "").strip()
-        if len(txt) < 40:
-            continue
-        doc_id = str(r.get("document_id") or "").strip()
-        if not doc_id:
-            doc_id = f"bps_ont:{_deterministic_digest(txt, digest_size=8)}"
-        raw_fam = str(r.get("family_id") or "").strip() or f"ont:{doc_id}"
-        split, fam_id = _resolve_canonical_split(
-            r.get("split"), doc_id, raw_fam, val_ratio, doc_map, fam_map
+        row = _format_ontology_sft_row(
+            r, manifest_version=manifest_version, val_ratio=val_ratio, doc_map=doc_map, fam_map=fam_map
         )
-        version = str(r.get("version") or manifest_version or "1.0.0").strip()
-
-        ind = str(r.get("indicator") or r.get("scheme") or "konsep statistik BPS").strip()
-        scheme = str(r.get("scheme") or "bps").strip()
-        code_val = str(r.get("code") or "-").strip()
-        source_lbl = str(r.get("source") or "BPS").strip()
-
-        ctx_block = (
-            f"Konteks:\n"
-            f"ID Dokumen: {doc_id}\n"
-            f"Konsep: {ind}\n"
-            f"Skema: {scheme} (kode: {code_val})\n"
-            f"Sumber: {source_lbl}\n"
-            f"Uraian: {txt}"
-        )
-
-        mode = int(hashlib.blake2b(doc_id.encode("utf-8"), digest_size=2).hexdigest(), 16) % 3
-        if mode == 0:
-            q = (
-                f"{ctx_block}\n\n"
-                f"Keluarkan HANYA objek JSON valid (tanpa teks tambahan) berisi key `konsep`, `skema`, `ringkasan`, dan `sumber_id`."
-            )
-            ans_obj = {
-                "konsep": ind,
-                "skema": scheme,
-                "ringkasan": _truncate_at_boundary(txt, 240),
-                "sumber_id": doc_id,
-            }
-            a = json.dumps(ans_obj, ensure_ascii=False)
-        elif mode == 1:
-            q = (
-                f"{ctx_block}\n\n"
-                f"Susun ringkasan konsep `{ind}` dalam bentuk daftar bernomor tepat 3 poin (1., 2., 3.)."
-            )
-            a = (
-                f"1. Topik/Konsep: {ind} (skema {scheme}, kode {code_val}).\n"
-                f"2. Keterangan resmi: {txt}\n"
-                f"3. Rujukan dokumentasi: [{doc_id}]."
-            )
-        else:
-            sents = _split_sentences(txt)
-            first_sent = (sents[0] if sents else txt).rstrip(".")
-            q = (
-                f"{ctx_block}\n\n"
-                f"Jelaskan secara ringkas dalam maksimal 2 kalimat dan wajib akhiri dengan ID sumber `{doc_id}`."
-            )
-            a = f"{first_sent}. Keterangan ini berasal dari dokumentasi resmi {source_lbl}. [{doc_id}]"
-
-        sft_rows.append(
-            {
-                "messages": [
-                    {"role": "system", "content": SYS_PROMPT},
-                    {"role": "user", "content": q},
-                    {"role": "assistant", "content": a},
-                ],
-                "source": "bps_ont_ifeval",
-                "category": "bps",
-                "lang": "id",
-                "source_document_id": doc_id,
-                "family_id": fam_id,
-                "split": split,
-                "version": version,
-            }
-        )
+        if row is not None:
+            sft_rows.append(row)
     return sft_rows
 
 
@@ -606,6 +786,7 @@ def main() -> None:
     parser.add_argument("--sft-out", type=Path, default=Path("data/processed/allstats_v0.3/bps_reasoning_ifeval_sft.jsonl"))
     parser.add_argument("--sft-val-out", type=Path, default=None, help="Optional separate validation SFT JSONL output")
     parser.add_argument("--corpus-dir", type=Path, default=None, help="Optional processed corpus dir with train/validation/test.jsonl for canonical split alignment")
+    parser.add_argument("--from-processed-corpus", action="store_true", help="Generate SFT rows directly from train/validation.jsonl in --corpus-dir when raw facts/ontology are absent (e.g., Colab)")
     parser.add_argument("--val-ratio", type=float, default=0.05, help="Deterministic family-level validation split ratio when input lacks 'split'")
     parser.add_argument("--include-test", action="store_true", help="Keep test-split rows in --sft-out (disabled by default to prevent leakage)")
     parser.add_argument("--max-facts", type=int, default=6000)
@@ -620,32 +801,42 @@ def main() -> None:
     )
     doc_map, fam_map = _load_canonical_split_maps(corpus_dir)
 
-    facts_required = not args.optional_facts
+    use_processed = bool(
+        args.from_processed_corpus
+        or (not args.facts.is_file() and not ont_path.is_file() and (corpus_dir / "train.jsonl").is_file())
+    )
+    facts_required = (not args.optional_facts) and (not use_processed)
     if facts_required and not args.facts.is_file():
         print(f"[Error] Required --facts input missing: {args.facts}", file=sys.stderr, flush=True)
         sys.exit(1)
-    if (ont_explicit or args.require_ontology) and not ont_path.is_file():
+    if (ont_explicit or args.require_ontology) and (not args.from_processed_corpus) and not ont_path.is_file():
         print(f"[Error] Required --ontology input missing: {ont_path}", file=sys.stderr, flush=True)
         sys.exit(1)
 
     raw_recs: List[Dict[str, Any]] = []
     dyn_sft: List[Dict[str, Any]] = []
-    if args.facts.is_file():
-        raw_recs, dyn_sft = build_from_dynamic_facts(
-            args.facts, args.max_facts, val_ratio=args.val_ratio, doc_map=doc_map, fam_map=fam_map
-        )
-    else:
-        print(f"[Info] Optional --facts not found, skipping: {args.facts}", flush=True)
-
     ont_sft: List[Dict[str, Any]] = []
-    if ont_path.is_file():
-        ont_sft = build_ifeval_from_ontology(
-            ont_path, args.max_ifeval, args.seed, val_ratio=args.val_ratio, doc_map=doc_map, fam_map=fam_map
-        )
-    else:
-        print(f"[Info] Optional --ontology not found, skipping: {ont_path}", flush=True)
 
-    all_sft = dyn_sft + ont_sft
+    if use_processed:
+        all_sft = build_from_processed_corpus(corpus_dir, args.max_facts, args.max_ifeval, args.seed)
+        dyn_sft = [r for r in all_sft if r.get("source") != "bps_ont_ifeval"]
+        ont_sft = [r for r in all_sft if r.get("source") == "bps_ont_ifeval"]
+    else:
+        if args.facts.is_file():
+            raw_recs, dyn_sft = build_from_dynamic_facts(
+                args.facts, args.max_facts, val_ratio=args.val_ratio, doc_map=doc_map, fam_map=fam_map
+            )
+        else:
+            print(f"[Info] Optional --facts not found, skipping: {args.facts}", flush=True)
+
+        if ont_path.is_file():
+            ont_sft = build_ifeval_from_ontology(
+                ont_path, args.max_ifeval, args.seed, val_ratio=args.val_ratio, doc_map=doc_map, fam_map=fam_map
+            )
+        else:
+            print(f"[Info] Optional --ontology not found, skipping: {ont_path}", flush=True)
+
+        all_sft = dyn_sft + ont_sft
     test_excluded = 0
     if not args.include_test:
         filtered_sft = [r for r in all_sft if r.get("split") != "test"]
