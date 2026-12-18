@@ -47,6 +47,43 @@ _SENT_SPLIT_RE = re.compile(
     r"(?<!\bNo)(?<!\bRp)(?<!\bdkk)(?<!\bdll)(?<!\bdsb)(?<!\byth)(?<!\bSdr)(?<!\bProf)(?<!\bDr)"
     r"(?<=[.!?])\s+(?=[A-Z0-9\"'(\[])"
 )
+_RE_NIK_16 = re.compile(r"(?<!\d)\d{16}(?!\d)")
+_RE_PHONE_ID = re.compile(r"(?<!\d)(?:\+62|62|0)8[1-9]\d{7,10}(?!\d)")
+_RE_EMAIL = re.compile(r"\b[\w.+-]+@[\w-]+\.[\w.-]+\b")
+
+
+def _redact_non_bps_email(match: re.Match[str]) -> str:
+    addr = match.group(0)
+    return addr if addr.lower().endswith("bps.go.id") else "[REDACTED_EMAIL]"
+
+
+def _sanitize_text_pii(text: str) -> str:
+    if not text:
+        return text
+    text = _RE_NIK_16.sub("[REDACTED_16DIGIT]", text)
+    text = _RE_PHONE_ID.sub("[REDACTED_PHONE]", text)
+    if "@" in text:
+        text = _RE_EMAIL.sub(_redact_non_bps_email, text)
+    return text
+
+
+def _sanitize_row_pii(row: Dict[str, Any]) -> Dict[str, Any]:
+    """Scrubs 16-digit IDs, Indonesian mobile numbers, and non-BPS emails across SFT/DPO turns."""
+    out = dict(row)
+    for msg_key in ("messages", "prompt_messages"):
+        msgs = out.get(msg_key)
+        if isinstance(msgs, list):
+            out[msg_key] = [
+                {**m, "content": _sanitize_text_pii(str(m.get("content") or ""))}
+                if isinstance(m, dict) and "content" in m
+                else m
+                for m in msgs
+            ]
+    for branch_key in ("chosen", "rejected"):
+        val = out.get(branch_key)
+        if isinstance(val, str):
+            out[branch_key] = _sanitize_text_pii(val)
+    return out
 
 
 def _read_jsonl(path: Optional[Path], limit: int = 0) -> List[Dict[str, Any]]:
@@ -75,7 +112,7 @@ def _write_jsonl_atomic(path: Path, rows: List[Dict[str, Any]]) -> None:
     try:
         with tmp.open("w", encoding="utf-8", newline="\n") as f:
             for row in rows:
-                f.write(json.dumps(row, ensure_ascii=False) + "\n")
+                f.write(json.dumps(_sanitize_row_pii(row), ensure_ascii=False) + "\n")
         os.replace(tmp, path)
     except Exception:
         tmp.unlink(missing_ok=True)
@@ -368,6 +405,7 @@ def _dedup_and_resolve_sft(
     conflicts_resolved = 0
 
     for row in rows:
+        row = _sanitize_row_pii(row)
         msgs = row.get("messages")
         if not isinstance(msgs, list) or not _is_clean_sft_messages(msgs):
             continue
@@ -1601,6 +1639,7 @@ def _dedup_dpo(pairs: Iterable[Dict[str, Any]]) -> Tuple[List[Dict[str, Any]], i
     out: List[Dict[str, Any]] = []
     conflicts = 0
     for p in pairs:
+        p = _sanitize_row_pii(p)
         p_msgs = p.get("prompt_messages")
         ch = str(p.get("chosen") or "").strip()
         rj = str(p.get("rejected") or "").strip()
