@@ -5,32 +5,15 @@
 //! incremental KV-cache decoding speedups.
 
 use allstats_ai::autograd::{no_grad, Var};
-use allstats_ai::datasets::{load_jsonl, OntologyRecord};
 use allstats_ai::embedding::Bm25Index;
 use allstats_ai::eval::run_allstats_bench;
 use allstats_ai::inference::{quantization_error, CachedDecoder, KvCache, QuantizedLinear};
-use allstats_ai::tensor::{SeededRng, Tensor};
+use allstats_ai::tensor::{JsonValue, SeededRng, Tensor};
 use allstats_ai::tokenizer::{BpeTokenizer, Tokenizer};
 use allstats_ai::transformer::{TransformerDecoder, TransformerEncoder};
 use std::fs;
 use std::path::Path;
 use std::time::Instant;
-
-fn load_split(path: &str, out: &mut Vec<OntologyRecord>) -> Vec<OntologyRecord> {
-    if !Path::new(path).exists() {
-        return Vec::new();
-    }
-    match load_jsonl(path) {
-        Ok(recs) => {
-            out.extend(recs.iter().cloned());
-            recs
-        }
-        Err(e) => {
-            eprintln!("Warning: gagal memuat {path}: {e}");
-            Vec::new()
-        }
-    }
-}
 
 fn first_existing<'a>(candidates: &[&'a str]) -> Option<&'a str> {
     candidates.iter().copied().find(|p| Path::new(p).exists())
@@ -39,27 +22,12 @@ fn first_existing<'a>(candidates: &[&'a str]) -> Option<&'a str> {
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("=== Allstats AI Phase VII-VIII Benchmark Suite ===");
 
-    let t_load = Instant::now();
-    let mut all_records = Vec::new();
-    let train_recs = load_split("data/processed/allstats_v0.1/train.jsonl", &mut all_records);
-    let val_recs = load_split(
-        "data/processed/allstats_v0.1/validation.jsonl",
-        &mut all_records,
-    );
-    let test_recs = load_split("data/processed/allstats_v0.1/test.jsonl", &mut all_records);
-
-    if all_records.is_empty() {
-        return Err("Corpus data/processed/allstats_v0.1/*.jsonl tidak ditemukan.".into());
+    let corpus = allstats_ai::Corpus::load()?;
+    let all_records = corpus.records;
+    let test_recs = corpus.test;
+    if test_recs.is_empty() {
+        return Err("Benchmark requires a non-empty test.jsonl".into());
     }
-
-    println!(
-        "Corpus loaded in {:.1} ms | train={} val={} test={} total={}",
-        t_load.elapsed().as_secs_f64() * 1000.0,
-        train_recs.len(),
-        val_recs.len(),
-        test_recs.len(),
-        all_records.len()
-    );
 
     let t_bm25 = Instant::now();
     let bm25 = Bm25Index::build(all_records);
@@ -111,7 +79,23 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     fs::create_dir_all("checkpoints")?;
     let report_path = "checkpoints/allstats_bench_report.json";
-    fs::write(report_path, report.to_json().to_string_pretty())?;
+    let mut payload = report.to_json();
+    if let JsonValue::Object(map) = &mut payload {
+        map.insert(
+            "corpus".into(),
+            JsonValue::Str(corpus.directory.display().to_string()),
+        );
+        map.insert("documents".into(), JsonValue::Number(bm25.len() as f64));
+        if tokenizer.is_some() {
+            map.insert(
+                "tokenizer_sha256".into(),
+                JsonValue::Str(allstats_ai::datasets::sha256_file(
+                    "checkpoints/bpe_v0.1.json",
+                )?),
+            );
+        }
+    }
+    fs::write(report_path, payload.to_string_pretty())?;
     println!("Saved AllstatsBench JSON report to {report_path}");
 
     if let Some(dec) = &decoder {

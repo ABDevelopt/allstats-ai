@@ -1,0 +1,98 @@
+{
+  "tokenizer": "checkpoints\\bpe_v0.3_code.json",
+  "tokenizer_sha256": "55105d4aca25fa6146676fb4b1f3aceb0fad233f8cb68d4e58c33666b1ec16f5",
+  "vocab_size": 24000,
+  "seq_len": 1024,
+  "pretrain_bin": {
+    "status": "SKIPPED"
+  },
+  "sft_jsonl": {
+    "path": "train.jsonl",
+    "total_rows": 4000,
+    "audited_sample_rows": 4000,
+    "valid_schema": 4000,
+    "invalid_schema": 0,
+    "invalid_schema_ratio": 0.0,
+    "role_sequence_errors": 0,
+    "empty_assistant": 0,
+    "exact_duplicates": 0,
+    "exact_dup_pct": 0.0,
+    "unique_rows": 4000,
+    "duplicate_user_prompts": 0,
+    "prompt_answer_conflicts": 0,
+    "token_len_min": 84,
+    "token_len_p50": 262,
+    "token_len_p95": 549,
+    "token_len_max": 995,
+    "surviving_answer_tokens_p50": 109,
+    "surviving_answer_tokens_min": 9,
+    "eos_surviving_rows": 4000,
+    "eos_lost_rows": 0,
+    "dropped_zero_answer_rows": 0,
+    "truncated_over_seq_len_pct": 0.0,
+    "eos_cut_pct": 0.0,
+    "code_reply_pct": 20.38,
+    "source_mix": {
+      "bps_direct": 1911,
+      "code_or_sql": 815,
+      "chat_general": 1274
+    },
+    "pii_hits": {
+      "digits_16": 0,
+      "phone_id": 0,
+      "personal_email": 0
+    },
+    "status": "PASS",
+    "failures": [],
+    "val": {
+      "path": "val.jsonl",
+      "total_rows": 5364,
+      "audited_sample_rows": 5364,
+      "valid_schema": 5364,
+      "invalid_schema": 0,
+      "invalid_schema_ratio": 0.0,
+      "role_sequence_errors": 0,
+      "empty_assistant": 0,
+      "exact_duplicates": 0,
+      "exact_dup_pct": 0.0,
+      "unique_rows": 5364,
+      "duplicate_user_prompts": 0,
+      "prompt_answer_conflicts": 0,
+      "token_len_min": 84,
+      "token_len_p50": 270,
+      "token_len_p95": 465,
+      "token_len_max": 889,
+      "surviving_answer_tokens_p50": 94,
+      "surviving_answer_tokens_min": 9,
+      "eos_surviving_rows": 5364,
+      "eos_lost_rows": 0,
+      "dropped_zero_answer_rows": 0,
+      "truncated_over_seq_len_pct": 0.0,
+      "eos_cut_pct": 0.0,
+      "code_reply_pct": 6.26,
+      "source_mix": {
+        "bps_direct": 4199,
+        "code_or_sql": 336,
+        "chat_general": 829
+      },
+      "pii_hits": {
+        "digits_16": 0,
+        "phone_id": 0,
+        "personal_email": 0
+      },
+      "identical_to_train": false,
+      "train_val_exact_overlap_count": 0,
+      "train_val_exact_overlap_pct": 0.0,
+      "train_val_prompt_overlap_count": 0,
+      "train_val_prompt_overlap_pct": 0.0
+    }
+  },
+  "dpo_jsonl": {
+    "status": "SKIPPED"
+  },
+  "status": "PASS",
+  "failures": [],
+  "warnings": [],
+  "flags": [],
+  "elapsed_s": 11.5
+}

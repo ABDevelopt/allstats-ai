@@ -160,6 +160,12 @@ impl QuantizedDecoder {
     /// Loads an FP32 `.safetensors` checkpoint directly into INT8 weights in parallel without
     /// building an autograd graph or duplicating all weights as intermediate `Vec<f32>`.
     pub fn load_safetensors<P: AsRef<Path>>(path: P) -> Result<Self, String> {
+        Self::load_with_tokenizer_hash(path).map(|(decoder, _)| decoder)
+    }
+
+    pub fn load_with_tokenizer_hash<P: AsRef<Path>>(
+        path: P,
+    ) -> Result<(Self, Option<String>), String> {
         let bytes =
             fs::read(path.as_ref()).map_err(|e| format!("failed to read safetensors: {e}"))?;
         let (header_end, views, meta) = parse_safetensors_header(&bytes)?;
@@ -251,20 +257,23 @@ impl QuantizedDecoder {
 
         let head_dim = cfg.head_dim();
         let (cos, sin) = precompute_rope_freqs(cfg.max_seq_len, head_dim, cfg.rope_base);
-        Ok(Self {
-            n_kv_heads: cfg.n_heads,
-            head_dim,
-            rope_neox: true,
-            bos_token_id: BpeTokenizer::default().bos_id(),
-            eos_token_id: BpeTokenizer::default().eos_id(),
-            config: cfg,
-            token_emb,
-            blocks,
-            final_norm_gamma,
-            lm_head,
-            cos,
-            sin,
-        })
+        Ok((
+            Self {
+                n_kv_heads: cfg.n_heads,
+                head_dim,
+                rope_neox: true,
+                bos_token_id: BpeTokenizer::default().bos_id(),
+                eos_token_id: BpeTokenizer::default().eos_id(),
+                config: cfg,
+                token_emb,
+                blocks,
+                final_norm_gamma,
+                lm_head,
+                cos,
+                sin,
+            },
+            meta.get("tokenizer_sha256").cloned(),
+        ))
     }
 
     pub fn memory_bytes(&self) -> usize {

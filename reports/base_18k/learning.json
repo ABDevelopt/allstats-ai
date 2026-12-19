@@ -1,0 +1,18 @@
+{
+  "family": "micro",
+  "steps": "120",
+  "expected": {
+    "A": "7",
+    "B": "9"
+  },
+  "before": {
+    "A": "\ufffd\ufffd\u0000\ufffd\ufffd\ufffd\ufffd\u0005:,{j",
+    "B": "\ufffd\ufffd\u0000\ufffd\ufffd\ufffd\ufffd\u0005:,{j"
+  },
+  "after": {
+    "A": "7",
+    "B": "9"
+  },
+  "first_loss": 5.772815,
+  "last_loss": 0.001647
+}

@@ -314,6 +314,32 @@ mod tests {
     }
 
     #[test]
+    fn calculations_distinguish_amounts_from_periods() {
+        let index = sample_bm25();
+        let engine = StatisticalRagEngine::new(&index, None, 2026);
+        for q in [
+            "Hitung pertumbuhan dari 100 pada 2023 menjadi 120 pada 2024",
+            "Hitung pertumbuhan dari 100 menjadi 120",
+            "Hitung pertumbuhan dari 2000 menjadi 2400",
+            "Hitung pertumbuhan dari 10,5 pada tahun 2023 menjadi 12,6 pada tahun 2024",
+        ] {
+            assert!(engine.answer(q, None).answer.contains("20.0000%"), "{q}");
+        }
+        for q in [
+            "Berapa pertumbuhan ekonomi Indonesia dari tahun 2023 ke 2024?",
+            "Berapa persentase penduduk miskin tahun 2023 dan 2024?",
+            "pertumbuhan PDB 2023-2024",
+            "Hitung pertumbuhan PDB 2023 ke 2024",
+            "Hitung pertumbuhan ekonomi tahun 2023 dan 2024",
+            "Hitung pertumbuhan dari 100 pada 2023 menjadi 120 pada 2035",
+            "pertumbuhan 10 20 30",
+        ] {
+            let answer = engine.answer(q, None);
+            assert!(answer.abstained && answer.tool_used.is_none(), "{q}");
+        }
+    }
+
+    #[test]
     fn test_rag_abstention_prompt_injection_and_citation_check() {
         let bm25 = sample_bm25();
         let engine = StatisticalRagEngine::new(&bm25, None, 2026);

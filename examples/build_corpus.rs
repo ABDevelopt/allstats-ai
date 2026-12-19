@@ -24,6 +24,10 @@ fn main() {
         PathBuf::from("data/raw/bps_dynamic_verbalized"),
         PathBuf::from("data/raw/bps_synthetic_reasoning"),
         PathBuf::from("data/raw/wikipedia_id"),
+        PathBuf::from("data/raw/scientific_papers_bps"),
+        PathBuf::from("data/raw/simpus_stis"),
+        PathBuf::from("data/raw/puebi_eyd_id"),
+        PathBuf::from("data/raw/tutorial_books"),
     ];
     let mut raw_dirs = Vec::new();
     for dir in candidate_dirs {

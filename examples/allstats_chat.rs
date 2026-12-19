@@ -1,4 +1,3 @@
-use allstats_ai::datasets::{load_jsonl, OntologyRecord};
 use allstats_ai::embedding::Bm25Index;
 use allstats_ai::inference::{ChatPromptStyle, GgufModelInfo, QuantizedDecoder};
 use allstats_ai::llm::{
@@ -94,32 +93,6 @@ impl GenerativeBundle {
             Self::Gguf { .. } => "quantized_decoder_gguf_int8",
         }
     }
-}
-
-fn load_full_corpus() -> Vec<OntologyRecord> {
-    let base_dir = [
-        "data/processed/allstats_v0.3",
-        "data/processed/allstats_v0.2",
-        "data/processed/allstats_v0.1",
-    ]
-    .into_iter()
-    .find(|d| Path::new(d).join("train.jsonl").exists())
-    .unwrap_or("data/processed/allstats_v0.1");
-
-    let mut all = Vec::new();
-    for file in ["train.jsonl", "validation.jsonl", "test.jsonl"] {
-        let p = Path::new(base_dir).join(file);
-        if p.exists() {
-            all.extend(load_jsonl(&p).expect("valid processed jsonl"));
-        }
-    }
-    if all.is_empty() {
-        eprintln!(
-            "Error: no processed corpus found under data/processed/. Run build_corpus first."
-        );
-        std::process::exit(1);
-    }
-    all
 }
 
 fn print_turn(turn_label: &str, query: &str, resp: &RagResponse) {
@@ -234,6 +207,7 @@ fn main() {
     let mut i = 0usize;
     while i < args.len() {
         match args[i].as_str() {
+            "--corpus-dir" => i += 2,
             "--demo" => {
                 demo_mode = true;
                 i += 1;
@@ -282,7 +256,9 @@ fn main() {
     }
 
     let t0 = Instant::now();
-    let records = load_full_corpus();
+    let records = allstats_ai::Corpus::load()
+        .expect("failed to load corpus")
+        .records;
     let bm25 = Bm25Index::build(records);
 
     let enc_path = Path::new("checkpoints/allstats_embed_micro.json");
@@ -325,39 +301,36 @@ fn main() {
                 chat_style: info.chat_style,
             })
         } else {
-            let qdec = QuantizedDecoder::load_safetensors(mpath).unwrap_or_else(|e| {
-                eprintln!("Error memuat model safetensors '{mpath}': {e}");
-                std::process::exit(1);
-            });
-            let chosen_bpe = bpe_override.clone().unwrap_or_else(|| {
-                let candidates = [
+            let (qdec, expected) = QuantizedDecoder::load_with_tokenizer_hash(mpath)
+                .unwrap_or_else(|e| {
+                    eprintln!("Error memuat model safetensors '{mpath}': {e}");
+                    std::process::exit(1);
+                });
+            let candidates = bpe_override.clone().map(|p| vec![p]).unwrap_or_else(|| {
+                vec![
                     "checkpoints/bpe_v0.3_48k.json",
                     "checkpoints/bpe_v0.3_code.json",
                     "checkpoints/bpe_v0.2.json",
                     "checkpoints/bpe_v0.1.json",
-                ];
-                candidates
-                    .iter()
-                    .find(|p| {
-                        Path::new(p).exists()
-                            && BpeTokenizer::load_from_file(p)
-                                .map(|t| t.vocab_size() == qdec.config.vocab_size)
-                                .unwrap_or(false)
-                    })
-                    .copied()
-                    .unwrap_or_else(|| {
-                        candidates
-                            .iter()
-                            .find(|p| Path::new(p).exists())
-                            .copied()
-                            .unwrap_or("checkpoints/bpe_v0.1.json")
-                    })
-                    .to_string()
+                ]
+                .into_iter()
+                .map(String::from)
+                .collect()
+            });
+            let chosen_bpe = candidates.into_iter().find(|p| {
+                expected.as_ref().is_some_and(|hash| allstats_ai::datasets::sha256_file(p).as_ref().ok()==Some(hash))
+            }).unwrap_or_else(||{
+                eprintln!("Tidak ada BPE dengan SHA-256 sesuai metadata checkpoint. Periksa --bpe dan model.");
+                std::process::exit(1);
             });
             let tok = BpeTokenizer::load_from_file(&chosen_bpe).unwrap_or_else(|e| {
                 eprintln!("Error memuat tokenizer BPE '{chosen_bpe}': {e}");
                 std::process::exit(1);
             });
+            if tok.vocab_size() != qdec.config.vocab_size {
+                eprintln!("Vocab BPE berbeda dari model");
+                std::process::exit(1);
+            }
             println!(
                 "Loaded INT8 QuantizedDecoder '{mpath}' ({:.2} MB RAM, vocab={})",
                 (qdec.memory_bytes() as f64) / (1024.0 * 1024.0),
@@ -389,8 +362,11 @@ fn main() {
                     .to_string();
         }
         Some(GenerativeBundle::Safetensors { .. }) => {
-            session.history[0].content =
-                "Anda adalah Allstats AI, asisten statistik resmi Indonesia.".to_string();
+            session.history[0].content = concat!(
+                "Anda adalah Allstats AI, asisten statistik resmi Indonesia yang membantu analisis data BPS, ",
+                "penalaran kuantitatif, pemrograman, dan instruksi umum secara akurat serta jujur."
+            )
+            .to_string();
         }
         None => {}
     }

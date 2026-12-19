@@ -34,10 +34,7 @@ from train_gpu_llm import (  # noqa: E402
     load_allstats_safetensors_into,
 )
 
-DEFAULT_SYSTEM_PROMPT = (
-    "Anda adalah Allstats AI, asisten statistik resmi Indonesia yang membantu analisis data BPS, "
-    "penalaran kuantitatif, pemrograman, dan instruksi umum secara akurat serta jujur."
-)
+from sft_contract import SYSTEM as DEFAULT_SYSTEM_PROMPT
 
 
 def _read_ckpt_full_meta(ckpt_path: Path) -> Dict[str, str]:
@@ -89,32 +86,20 @@ def discover_checkpoint_and_tokenizer(
         )
 
     tok_path = Path(tok_arg) if tok_arg else None
-    if tok_path is None or not tok_path.exists():
-        meta = _read_ckpt_full_meta(ckpt_path)
-        cfg = json.loads(meta["allstats_config"])
-        need_vocab = int(cfg["vocab_size"])
-        need_sha = meta.get("tokenizer_sha256", "")
-        if need_sha:
-            for cand in tok_candidates:
-                if cand.exists():
-                    t_cand = AllstatsBpeTokenizer(cand)
-                    if t_cand.sha256 == need_sha:
-                        tok_path = cand
-                        break
-        if tok_path is None:
-            for cand in tok_candidates:
-                if cand.exists():
-                    t_cand = AllstatsBpeTokenizer(cand)
-                    if t_cand.vocab_size == need_vocab:
-                        tok_path = cand
-                        break
-        if tok_path is None:
-            tok_path = next((p for p in tok_candidates if p.exists()), None)
+    meta = _read_ckpt_full_meta(ckpt_path)
+    expected = meta.get("tokenizer_sha256")
+    if not expected:
+        raise ValueError("Missing tokenizer_sha256 in checkpoint")
+    if tok_path is None:
+        tok_path = next((p for p in tok_candidates if p.is_file()
+                         and AllstatsBpeTokenizer(p).sha256 == expected), None)
 
     if tok_path is None or not tok_path.exists():
         raise FileNotFoundError(
             "Tokenizer BPE .json tidak ditemukan. Berikan --tokenizer <path/ke/bpe.json>."
         )
+    if AllstatsBpeTokenizer(tok_path).sha256 != expected:
+        raise ValueError("Tokenizer checksum mismatch")
     return ckpt_path, tok_path
 
 

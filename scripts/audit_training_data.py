@@ -37,6 +37,7 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
+from sft_contract import SYSTEM, valid_dialog, turn_keys
 from train_gpu_llm import (  # noqa: E402
     BPE_BOS_ID,
     BPE_EOS_ID,
@@ -467,7 +468,10 @@ def audit_binary_stream(
         "train_tokenizer_sha256_status": train_meta_check["tokenizer_sha256_status"],
         "val_tokenizer_sha256_status": val_meta_check["tokenizer_sha256_status"],
         "state_meta": {
+            "bps_tokens_written": state_meta.get("bps_tokens_written"),
             "code_tokens_written": state_meta.get("code_tokens_written"),
+            "edu_tokens_written": state_meta.get("edu_tokens_written"),
+            "reason_tokens_written": state_meta.get("reason_tokens_written"),
             "bps_docs_interleaved": state_meta.get("bps_docs_interleaved"),
             "completed": state_meta.get("completed"),
             "val_completed": state_meta.get("val_completed"),
@@ -584,7 +588,7 @@ def _validate_dpo_record(
         if not isinstance(prompt_raw, str) or not prompt_raw.strip():
             return False, None, "", "", False
         prompt_msgs = [
-            {"role": "system", "content": "Anda adalah Allstats AI, asisten statistik resmi Indonesia."},
+            {"role": "system", "content": SYSTEM},
             {"role": "user", "content": prompt_raw.strip()},
         ]
 
@@ -644,6 +648,7 @@ def _scan_sft_file(
     dup_user_prompts = 0
 
     seen_exact: Set[bytes] = set()
+    supervised_prompts: Set[bytes] = set()
     prompt_to_answers: Dict[bytes, Set[bytes]] = defaultdict(set)
     pii_totals: Counter[str] = Counter()
     source_counts: Counter[str] = Counter()
@@ -672,8 +677,10 @@ def _scan_sft_file(
                 invalid_schema += 1
                 continue
 
-            if bad_role_seq:
+            if bad_role_seq or not valid_dialog(rec["messages"]):
                 role_seq_errors += 1
+            else:
+                supervised_prompts.update(turn_keys(rec["messages"]))
             if has_empty_asst:
                 empty_assistant += 1
             valid_schema += 1
@@ -765,6 +772,8 @@ def _scan_sft_file(
         "role_sequence_errors": role_seq_errors,
         "empty_assistant": empty_assistant,
         "exact_duplicates": exact_duplicates,
+        "exact_dup_pct": round((100.0 * exact_duplicates) / total_n, 2),
+        "unique_rows": max(0, valid_schema - exact_duplicates),
         "duplicate_user_prompts": dup_user_prompts,
         "prompt_answer_conflicts": prompt_answer_conflicts,
         "token_len_min": tok_lens[0] if tok_lens else 0,
@@ -782,7 +791,7 @@ def _scan_sft_file(
         "source_mix": dict(source_counts),
         "pii_hits": dict(pii_totals),
         "_seen_exact": seen_exact,
-        "_seen_prompts": set(prompt_to_answers.keys()),
+        "_seen_prompts": supervised_prompts,
     }
 
 
@@ -806,6 +815,8 @@ def audit_sft_jsonl(
     train_prompts = train_res.pop("_seen_prompts")
 
     failures: List[str] = []
+    if train_res["eos_lost_rows"] or train_res["role_sequence_errors"]:
+        failures.append("Invalid SFT train dialog or lost EOS")
     if train_res["total_rows"] == 0:
         failures.append("sft_jsonl contains 0 non-empty rows")
     if train_res["valid_schema"] == 0 and train_res["total_rows"] > 0:
@@ -844,6 +855,8 @@ def audit_sft_jsonl(
             val_res["train_val_prompt_overlap_pct"] = prompt_overlap_pct
             val_summary = val_res
 
+            if val_res["eos_lost_rows"] or val_res["role_sequence_errors"]:
+                failures.append("Invalid SFT validation dialog or lost EOS")
             if identical:
                 failures.append("sft_jsonl and sft_val_jsonl are byte-identical (100% leakage)")
             if prompt_overlap_pct > max_val_overlap_pct or exact_overlap_pct > max_val_overlap_pct:
@@ -1163,6 +1176,8 @@ def evaluate_flags(report: Dict[str, Any]) -> Tuple[List[str], List[str]]:
             warnings.append(f"WARN: SFT role_sequence_errors={s['role_sequence_errors']}")
         if s.get("prompt_answer_conflicts", 0) > 0:
             warnings.append(f"WARN: SFT prompt_answer_conflicts={s['prompt_answer_conflicts']}")
+        if s.get("exact_dup_pct", 0.0) > 15.0:
+            warnings.append(f"WARN: SFT exact duplication high ({s['exact_dup_pct']}%; pertimbangkan sumber unik tambahan)")
         if s.get("truncated_over_seq_len_pct", 0.0) > 10.0:
             warnings.append(
                 f"WARN: {s['truncated_over_seq_len_pct']}% SFT rows > seq_len (pertimbangkan naikkan seq_len)"
@@ -1284,7 +1299,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             print(
                 f"\n[2/3 SFT JSONL] status={sft_rep['status']} | total={sft_rep['total_rows']:,} rows (sampled={sft_rep['audited_sample_rows']:,})\n"
                 f"  Schema       : valid={sft_rep['valid_schema']} | invalid={sft_rep['invalid_schema']} | role_err={sft_rep['role_sequence_errors']} | "
-                f"empty_asst={sft_rep['empty_assistant']} | exact_dup={sft_rep['exact_duplicates']} | conflicts={sft_rep['prompt_answer_conflicts']}\n"
+                f"empty_asst={sft_rep['empty_assistant']} | exact_dup={sft_rep['exact_duplicates']} ({sft_rep.get('exact_dup_pct', 0.0)}%) | conflicts={sft_rep['prompt_answer_conflicts']}\n"
                 f"  Token length : min={sft_rep['token_len_min']} | p50={sft_rep['token_len_p50']} | "
                 f"p95={sft_rep['token_len_p95']} | max={sft_rep['token_len_max']}\n"
                 f"  Survival     : ans_tok_p50={sft_rep['surviving_answer_tokens_p50']} | eos_ok={sft_rep['eos_surviving_rows']} | "

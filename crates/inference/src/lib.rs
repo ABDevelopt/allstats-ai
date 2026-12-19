@@ -270,6 +270,29 @@ mod tests {
         assert_eq!(code, 200);
         assert!(body.contains("bps_concept_msind:258"));
 
+        for (question, expected) in [
+            (
+                "Berapa pertumbuhan ekonomi Indonesia dari tahun 2023 ke 2024?",
+                "clarify_values",
+            ),
+            (
+                "Berapa persentase penduduk miskin tahun 2023 dan 2024?",
+                "clarify_values",
+            ),
+            (
+                "Hitung pertumbuhan dari 100 pada 2023 menjadi 120 pada 2024",
+                "20.0000%",
+            ),
+            ("Hitung pertumbuhan dari 100 menjadi 120", "20.0000%"),
+        ] {
+            let (code, body) = post_auth(
+                "/v1/chat/completions",
+                &format!(r#"{{"prompt":"{question}"}}"#),
+            );
+            assert_eq!(code, 200);
+            assert!(body.contains(expected), "{body}");
+        }
+
         // 4. Metrics endpoint
         let (code, body) = send_raw_http(&addr, "GET /metrics HTTP/1.1\r\nHost: localhost\r\n\r\n");
         assert_eq!(code, 200);

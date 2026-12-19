@@ -15,7 +15,12 @@ import json
 import os
 from pathlib import Path
 import shutil
-import struct
+import tempfile
+import re
+if __package__:
+    from .checkpoint_state import sha256, verified_state, metadata
+else:
+    from checkpoint_state import sha256, verified_state, metadata
 import sys
 from typing import Dict, List
 
@@ -47,29 +52,17 @@ def _load_hf_token() -> str:
     return ""
 
 
-def _local_safetensors_step(path: Path) -> int:
-    if not path.is_file():
-        return -1
-    try:
-        with path.open("rb") as f:
-            hlen = struct.unpack("<Q", f.read(8))[0]
-            hdr = json.loads(f.read(hlen).decode("utf-8"))
-        return int(hdr.get("__metadata__", {}).get("step", "0"))
-    except Exception:
-        return -1
+def _safe_name(name: str) -> str:
+    if not re.fullmatch(r"[A-Za-z0-9_-][A-Za-z0-9_.-]*", name):
+        raise ValueError(f"Invalid artifact name: {name}")
+    return name
 
 
-def _local_phase_step(exp_dir: Path, phase_stem: str) -> int:
-    done_p = exp_dir / f"{phase_stem}.done.json"
-    ckpt_p = exp_dir / f"{phase_stem}.safetensors"
-    st = _local_safetensors_step(ckpt_p)
-    if done_p.is_file():
-        try:
-            dj = json.loads(done_p.read_text(encoding="utf-8"))
-            st = max(st, int(dj.get("step", -1)))
-        except Exception:
-            pass
-    return st
+def phase_of(name: str) -> str:
+    for suffix in (".safetensors.train_state.pt", *ALLOWED_EXP_SUFFIXES):
+        if name.endswith(suffix):
+            return name[:-len(suffix)]
+    raise ValueError(f"Unknown artifact: {name}")
 
 
 def collect_push_files(drive_out: Path, experiment_id: str) -> List[tuple[Path, str]]:
@@ -87,85 +80,123 @@ def collect_push_files(drive_out: Path, experiment_id: str) -> List[tuple[Path, 
     return pairs
 
 
+def _activate(staged, backup):
+    # Replace only verified files. Roll back earlier replacements on I/O errors.
+    saved, installed = [], []
+    try:
+        for src, dst in staged:
+            if dst.exists():
+                old = backup / dst.name
+                os.replace(dst, old)
+                saved.append((old, dst))
+            if src is not None:
+                os.replace(src, dst)
+                installed.append(dst)
+    except BaseException:
+        for dst in reversed(installed):
+            dst.unlink(missing_ok=True)
+        for old, dst in reversed(saved):
+            os.replace(old, dst)
+        raise
+
+
 def pull_state(api, hf_hub_download, repo_id: str, drive_out: Path, experiment_id: str, revision: str) -> Dict[str, object]:
-    drive_out.mkdir(parents=True, exist_ok=True)
-    exp_dir = drive_out / experiment_id
+    exp_dir = drive_out / _safe_name(experiment_id)
     exp_dir.mkdir(parents=True, exist_ok=True)
     token = _load_hf_token() or None
-
+    prefix = f"outputs/{experiment_id}/"
+    manifest = prefix + "sync_manifest.json"
     try:
-        repo_files = set(api.list_repo_files(repo_id=repo_id, repo_type="model", revision=revision))
+        info = api.repo_info(repo_id=repo_id, repo_type="model", revision=revision)
     except Exception as exc:
-        return {"pulled": [], "skipped": [], "note": f"repo tidak tersedia/kosong ({exc})"}
+        if getattr(getattr(exc, "response", None), "status_code", None) == 404:
+            return {"pulled": [], "skipped": [], "note": "Repo belum tersedia"}
+        raise
+    if not info.sha:
+        raise ValueError("Missing HF commit SHA")
+    if manifest not in {item.rfilename for item in info.siblings}:
+        return {"pulled": [], "skipped": [], "note": "No published experiment"}
 
-    exp_prefix = f"outputs/{experiment_id}/"
-    remote_steps: Dict[str, int] = {}
-    manifest_rf = f"{exp_prefix}sync_manifest.json"
-    if manifest_rf in repo_files:
-        try:
-            dl_m = Path(hf_hub_download(repo_id=repo_id, filename=manifest_rf, repo_type="model", revision=revision, token=token))
-            mf = json.loads(dl_m.read_text(encoding="utf-8"))
-            for stem, st_val in (mf.get("phase_steps") or {}).items():
-                remote_steps[str(stem)] = max(remote_steps.get(str(stem), -1), int(st_val))
-        except Exception:
-            pass
-    done_files = [rf for rf in repo_files if rf.startswith(exp_prefix) and rf.endswith(".done.json")]
-    for rf in done_files:
-        try:
-            dl = Path(hf_hub_download(repo_id=repo_id, filename=rf, repo_type="model", revision=revision, token=token))
-            dj = json.loads(dl.read_text(encoding="utf-8"))
-            stem = Path(rf).name[: -len(".done.json")]
-            remote_steps[stem] = max(remote_steps.get(stem, -1), int(dj.get("step", 0)))
-        except Exception:
-            pass
+    def download(remote):
+        return Path(hf_hub_download(repo_id=repo_id, filename=remote, repo_type="model",
+                                    revision=info.sha, token=token))
 
-    pulled: List[str] = []
-    skipped: List[str] = []
-    targets = sorted(
-        rf
-        for rf in repo_files
-        if (rf.startswith("outputs/bpe_v0.3_") and rf.endswith(".json"))
-        or (rf.startswith(exp_prefix) and any(rf.endswith(sfx) for sfx in ALLOWED_EXP_SUFFIXES))
-    )
-    for rf in targets:
-        rel = rf[len("outputs/") :]
-        dst = drive_out / rel
-        if rf.startswith(exp_prefix):
-            fname = Path(rf).name
-            stem = next((fname[: -len(sfx)] for sfx in ALLOWED_EXP_SUFFIXES if fname.endswith(sfx)), "")
-            l_step = _local_phase_step(exp_dir, stem) if stem else -1
-            if l_step >= 0:
-                r_step = remote_steps.get(stem, -1)
-                if r_step <= l_step and (dst.is_file() or fname.endswith(".train_state.pt")):
-                    skipped.append(rel)
+    mf = json.loads(download(manifest).read_text(encoding="utf8"))
+    if mf.get("experiment_id") != experiment_id or mf.get("format") != 2:
+        raise ValueError("Missing or incompatible verified sync manifest")
+    selected, skipped, staged = set(), [], []
+    for stem, step in mf["phase_steps"].items():
+        ckpt = exp_dir / f"{_safe_name(stem)}.safetensors"
+        local_step = int(metadata(ckpt)["step"]) if ckpt.exists() else -1
+        if local_step < int(step):
+            selected.add(stem)
+        elif local_step == int(step):
+            # Repair interrupted installations of the same revision, never
+            # silently overwrite a different branch at the same step.
+            if sha256(ckpt) != mf["files"][prefix + ckpt.name]:
+                raise ValueError(f"Divergent checkpoint at step {step}: {stem}")
+            try:
+                verified_state(ckpt)
+            except (ValueError, FileNotFoundError):
+                selected.add(stem)
+    with tempfile.TemporaryDirectory(dir=drive_out) as tmp:
+        temp = Path(tmp)
+        backup = temp / "previous"
+        backup.mkdir()
+        tokenizers = set()
+        for remote, checksum in mf["files"].items():
+            if remote.startswith(prefix):
+                name = _safe_name(remote[len(prefix):])
+                if phase_of(name) not in selected:
+                    skipped.append(remote)
                     continue
-        elif dst.is_file():
-            skipped.append(rel)
-            continue
-        dl = Path(hf_hub_download(repo_id=repo_id, filename=rf, repo_type="model", revision=revision, token=token))
-        dst.parent.mkdir(parents=True, exist_ok=True)
-        tmp = dst.with_name(f"{dst.name}.tmp")
-        shutil.copy2(dl, tmp)
-        os.replace(tmp, dst)
-        pulled.append(rel)
+                dst = exp_dir / name
+            elif remote.startswith("outputs/bpe_v0.3_") and remote.endswith(".json"):
+                name = _safe_name(remote[len("outputs/"):])
+                dst = drive_out / name
+                if not name.endswith(".meta.json"):
+                    tokenizers.add(checksum)
+                if dst.exists():
+                    if sha256(dst) != checksum:
+                        raise ValueError(f"Different local tokenizer artifact: {name}")
+                    skipped.append(remote)
+                    continue
+            else:
+                raise ValueError(f"Unexpected manifest path {remote}")
+            src = temp / name
+            shutil.copyfile(download(remote), src)
+            if sha256(src) != checksum:
+                raise ValueError(f"Checksum mismatch: {name}")
+            staged.append((src, dst))
+        for stem in selected:
+            ckpt = temp / f"{stem}.safetensors"
+            state = verified_state(ckpt)
+            if state["scheduler_step"] != mf["phase_steps"][stem] or state["tokenizer_sha256"] not in tokenizers:
+                raise ValueError(f"Invalid checkpoint package: {stem}")
+            del state  # Release the memory map before moving staged files on Windows.
+            for suffix in ALLOWED_EXP_SUFFIXES + (".safetensors.train_state.pt",):
+                name = stem + suffix
+                if (exp_dir / name).exists() and not (temp / name).exists():
+                    staged.append((None, exp_dir / name))
+        _activate(staged, backup)
+    return {"pulled": [str(dst.relative_to(drive_out)) for src, dst in staged if src], "skipped": skipped}
 
-    return {"pulled": pulled, "skipped": skipped}
 
-
-def _write_sync_metadata(drive_out: Path, experiment_id: str, repo_id: str) -> None:
-    exp_dir = drive_out / experiment_id
-    if exp_dir.is_dir():
-        phase_steps: Dict[str, int] = {}
-        for ckpt in sorted(exp_dir.glob("*.safetensors")):
-            stem = ckpt.stem
-            phase_steps[stem] = _local_phase_step(exp_dir, stem)
-        m_path = exp_dir / "sync_manifest.json"
-        tmp_m = m_path.with_name(f"{m_path.name}.tmp")
-        tmp_m.write_text(
-            json.dumps({"experiment_id": experiment_id, "phase_steps": phase_steps}, indent=2),
-            encoding="utf-8",
-        )
-        os.replace(tmp_m, m_path)
+def _write_sync_metadata(drive_out: Path, experiment_id: str, repo_id: str, pairs) -> None:
+    exp_dir = drive_out / _safe_name(experiment_id)
+    exp_dir.mkdir(exist_ok=True, parents=True)
+    steps = {}
+    hashes = {remote: sha256(local) for local, remote in pairs}
+    for ckpt in exp_dir.glob("*.safetensors"):
+        state = verified_state(ckpt)
+        if state["tokenizer_sha256"] not in {hashes[r] for _, r in pairs if r.startswith("outputs/bpe_v0.3_")}:
+            raise ValueError(f"Missing matching tokenizer for {ckpt}")
+        steps[ckpt.stem] = state["scheduler_step"]
+    manifest = {"format": 2, "experiment_id": experiment_id, "phase_steps": steps, "files": hashes}
+    m_path = exp_dir / "sync_manifest.json"
+    tmp = m_path.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(manifest, indent=2), encoding="utf8")
+    os.replace(tmp, m_path)
 
     readme_p = drive_out / "README.md"
     readme_txt = (
@@ -184,9 +215,11 @@ def _write_sync_metadata(drive_out: Path, experiment_id: str, repo_id: str) -> N
     os.replace(tmp_r, readme_p)
 
 
-def push_state(api, repo_id: str, drive_out: Path, experiment_id: str, public: bool = False) -> Dict[str, object]:
-    _write_sync_metadata(drive_out, experiment_id, repo_id)
-    pairs = collect_push_files(drive_out, experiment_id)
+def push_state(api, repo_id: str, drive_out: Path, experiment_id: str, public: bool = False, revision: str = "main") -> Dict[str, object]:
+    pairs = collect_push_files(drive_out, _safe_name(experiment_id))
+    if not pairs:
+        return {"pushed": []}
+    _write_sync_metadata(drive_out, experiment_id, repo_id, pairs)
     exp_dir = drive_out / experiment_id
     manifest_p = exp_dir / "sync_manifest.json"
     if manifest_p.is_file():
@@ -194,19 +227,25 @@ def push_state(api, repo_id: str, drive_out: Path, experiment_id: str, public: b
     readme_p = drive_out / "README.md"
     if readme_p.is_file():
         pairs.append((readme_p, "README.md"))
-    if not pairs:
-        return {"pushed": [], "repo_url": f"https://huggingface.co/{repo_id}"}
     api.create_repo(repo_id=repo_id, repo_type="model", private=(not public), exist_ok=True)
-    pushed: List[str] = []
-    for local_p, remote_p in pairs:
-        api.upload_file(
-            path_or_fileobj=str(local_p),
-            path_in_repo=remote_p,
-            repo_id=repo_id,
-            repo_type="model",
-            commit_message=f"Sync {remote_p}",
-        )
-        pushed.append(remote_p)
+    from huggingface_hub import CommitOperationAdd, hf_hub_download
+    info = api.repo_info(repo_id=repo_id, repo_type="model", revision=revision)
+    remote_manifest = f"outputs/{experiment_id}/sync_manifest.json"
+    if remote_manifest in {item.rfilename for item in info.siblings}:
+        source = hf_hub_download(repo_id=repo_id, repo_type="model", filename=remote_manifest,
+                                 revision=info.sha, token=_load_hf_token() or None)
+        remote = json.loads(Path(source).read_text(encoding="utf8"))
+        local = json.loads(manifest_p.read_text(encoding="utf8"))
+        for phase, step in remote["phase_steps"].items():
+            current = local["phase_steps"].get(phase, -1)
+            key = f"outputs/{experiment_id}/{phase}.safetensors"
+            if current < step or (current == step and remote.get("files", {}).get(key) != local["files"][key]):
+                raise ValueError(f"Remote phase {phase} is newer or divergent. Pull before pushing.")
+    operations = [CommitOperationAdd(path_in_repo=remote, path_or_fileobj=str(local)) for local, remote in pairs]
+    api.create_commit(repo_id=repo_id, repo_type="model", operations=operations,
+                      parent_commit=info.sha, revision=revision,
+                      commit_message=f"Sync verified experiment {experiment_id}")
+    pushed = [remote for _, remote in pairs]
     return {"pushed": pushed, "public": public, "repo_url": f"https://huggingface.co/{repo_id}"}
 
 
@@ -234,7 +273,7 @@ def main() -> None:
     if args.action == "pull":
         res = pull_state(api, hf_hub_download, args.repo_id, args.drive_out, args.experiment_id, args.revision)
     else:
-        res = push_state(api, args.repo_id, args.drive_out, args.experiment_id, public=args.public)
+        res = push_state(api, args.repo_id, args.drive_out, args.experiment_id, public=args.public, revision=args.revision)
     print(json.dumps(res, ensure_ascii=False), flush=True)
 
 

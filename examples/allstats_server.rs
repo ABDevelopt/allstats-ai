@@ -4,7 +4,7 @@
 //!   cargo run --release -j 1 --example allstats_server -- --self-test
 //!   cargo run --release -j 1 --example allstats_server -- --bind 127.0.0.1:8080
 
-use allstats_ai::datasets::{load_jsonl, sha256_file, OntologyRecord};
+use allstats_ai::datasets::sha256_file;
 use allstats_ai::embedding::Bm25Index;
 use allstats_ai::inference::{
     serve_listener, InferenceService, ModelEntry, ModelRegistry, ServerConfig,
@@ -19,31 +19,20 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 
-fn load_split(path: &str, out: &mut Vec<OntologyRecord>) {
-    if Path::new(path).exists() {
-        if let Ok(recs) = load_jsonl(path) {
-            out.extend(recs);
-        }
-    }
-}
-
 fn first_existing<'a>(candidates: &[&'a str]) -> Option<&'a str> {
     candidates.iter().copied().find(|p| Path::new(p).exists())
 }
 
 fn build_service(config: ServerConfig) -> Result<InferenceService, String> {
-    let mut all_records = Vec::new();
-    load_split("data/processed/allstats_v0.1/train.jsonl", &mut all_records);
-    load_split(
-        "data/processed/allstats_v0.1/validation.jsonl",
-        &mut all_records,
-    );
-    load_split("data/processed/allstats_v0.1/test.jsonl", &mut all_records);
-
-    if all_records.is_empty() {
-        return Err("Corpus data/processed/allstats_v0.1/*.jsonl tidak ditemukan.".to_string());
-    }
-
+    let corpus = allstats_ai::Corpus::load()?;
+    let all_records = corpus.records;
+    let corpus_meta = JsonValue::object(vec![
+        (
+            "corpus",
+            JsonValue::Str(corpus.directory.display().to_string()),
+        ),
+        ("documents", JsonValue::Number(all_records.len() as f64)),
+    ]);
     let bm25 = Bm25Index::build(all_records);
     let mut registry = ModelRegistry::new();
 
@@ -57,7 +46,7 @@ fn build_service(config: ServerConfig) -> Result<InferenceService, String> {
             checkpoint_path: "checkpoints/bpe_v0.1.json".to_string(),
             sha256: sha,
             active: true,
-            metadata: JsonValue::Null,
+            metadata: corpus_meta.clone(),
         });
         Some(tok)
     } else {
@@ -77,7 +66,7 @@ fn build_service(config: ServerConfig) -> Result<InferenceService, String> {
             checkpoint_path: path.to_string(),
             sha256: sha,
             active: true,
-            metadata: JsonValue::Null,
+            metadata: corpus_meta.clone(),
         });
         Some(enc)
     } else {
@@ -98,7 +87,7 @@ fn build_service(config: ServerConfig) -> Result<InferenceService, String> {
             checkpoint_path: path.to_string(),
             sha256: sha,
             active: true,
-            metadata: JsonValue::Null,
+            metadata: corpus_meta.clone(),
         });
         Some(dec)
     } else {

@@ -83,7 +83,7 @@ pub fn detect_future_actual_year(query: &str, current_year: u32) -> Option<u32> 
     None
 }
 
-/// Verifies every `[bps_...]` or `[wiki_...]` citation in `response` belongs to `valid_doc_ids`.
+/// Accept registered IDs from any corpus and reject unregistered document-like labels.
 pub fn verify_citations(
     response: &str,
     valid_doc_ids: &HashSet<String>,
@@ -96,7 +96,9 @@ pub fn verify_citations(
         if bytes[i] == b'[' {
             if let Some(rel_end) = response[i + 1..].find(']') {
                 let candidate = &response[i + 1..i + 1 + rel_end];
-                if candidate.starts_with("bps_") || candidate.starts_with("wiki_") {
+                if valid_doc_ids.contains(candidate)
+                    || (candidate.contains(['_', ':']) && !candidate.contains([' ', '=', '"']))
+                {
                     count += 1;
                     if !valid_doc_ids.contains(candidate) {
                         invalid.push(candidate.to_string());
@@ -107,6 +109,9 @@ pub fn verify_citations(
             }
         }
         i += 1;
+    }
+    if count == 0 && !valid_doc_ids.is_empty() {
+        invalid.push("missing citation".to_string());
     }
     if invalid.is_empty() {
         Ok(count)
@@ -151,6 +156,47 @@ pub fn extract_numbers(query: &str) -> Vec<f64> {
         }
     }
     nums
+}
+
+/// Calendar labels are not operands. Keep four-digit amounts in explicit
+/// calculations (for example, "dari 2000 menjadi 2500").
+fn calculation_values(query: &str) -> Vec<f64> {
+    let mut values = Vec::new();
+    let mut previous = "";
+    let mut after_year = false;
+    let explicit = query.contains("menjadi")
+        || query.contains("sebesar")
+        || query.contains("nilai awal")
+        || query.contains("nilai akhir");
+    for word in query.split(|c: char| c.is_whitespace() || "()[]:;!?".contains(c)) {
+        let word = word.trim_matches(['.', ',']);
+        if word.is_empty() {
+            continue;
+        }
+        let period = matches!(
+            previous,
+            "triwulan" | "kuartal" | "semester" | "bulan" | "tw" | "q"
+        );
+        let year_context = matches!(previous, "tahun" | "periode" | "pada" | "di" | "th")
+            || (after_year && matches!(previous, "dan" | "ke" | "hingga" | "sampai" | "s.d"));
+        if word.split_once(['-', '–']).is_some_and(|(a, b)| {
+            [a, b]
+                .iter()
+                .all(|v| v.parse::<u32>().is_ok_and(|y| (1900..=2100).contains(&y)))
+        }) {
+            after_year = true;
+        } else {
+            for value in extract_numbers(word) {
+                let year = (1900.0..=2100.0).contains(&value) && value.fract() == 0.0;
+                after_year = year && (year_context || (!explicit && !word.starts_with("rp")));
+                if !after_year && !period && !word.starts_with('q') && !word.starts_with("tw") {
+                    values.push(value);
+                }
+            }
+        }
+        previous = word;
+    }
+    values
 }
 
 /// Statistical RAG & Deterministic Tool-Calling Engine (Roadmap Steps 23-24, p. 13).
@@ -200,7 +246,19 @@ impl<'a> StatisticalRagEngine<'a> {
         }
 
         // 1. Abstention guard for future-year actual data (Roadmap p. 13)
-        if let Some(future_year) = detect_future_actual_year(trimmed, self.current_year) {
+        let nums = calculation_values(&low);
+        let growth =
+            low.contains("pertumbuhan") || low.contains("tumbuh") || low.contains("growth");
+        let percentage =
+            low.contains("persentase") || low.contains("proporsi") || low.contains("persen dari");
+        let explicit_pair = (growth || percentage)
+            && nums.len() == 2
+            && !low.contains("tahun")
+            && !low.contains("periode")
+            && !low.contains("pada ");
+        if let Some(future_year) = detect_future_actual_year(trimmed, self.current_year)
+            .filter(|year| !explicit_pair || !nums.contains(&f64::from(*year)))
+        {
             return RagResponse {
                 answer: format!(
                     "Data aktual untuk tahun {future_year} belum tersedia karena melampaui periode rilis berjalan ({}). Saya tidak dapat mengarang atau memprediksi angka resmi tanpa publikasi atau data proyeksi resmi BPS.",
@@ -214,12 +272,23 @@ impl<'a> StatisticalRagEngine<'a> {
             };
         }
 
-        let nums = extract_numbers(trimmed);
-
-        // 2. Deterministic statistical calculation intents
-        if (low.contains("pertumbuhan") || low.contains("tumbuh") || low.contains("growth"))
-            && nums.len() >= 2
+        let conceptual =
+            low.contains("definisi") || low.contains("rumus") || low.contains("laporan");
+        if (growth || percentage)
+            && nums.len() != 2
+            && trimmed.chars().any(|c| c.is_ascii_digit())
+            && !conceptual
         {
+            return RagResponse {
+                answer: "Saya belum dapat memastikan dua nilai untuk perhitungan ini. Sebutkan nilai beserta satuannya, atau rincikan indikator, wilayah, dan periode rilis yang dimaksud.".into(),
+                intent: "clarify_values".into(),
+                tool_used: None,
+                citations: Vec::new(),
+                abstained: true,
+                latency_ms: t0.elapsed().as_secs_f64() * 1000.0,
+            };
+        }
+        if growth && !conceptual && nums.len() == 2 {
             let call = ToolCall {
                 tool: "calculate_growth".to_string(),
                 args: JsonValue::object(vec![
@@ -238,9 +307,7 @@ impl<'a> StatisticalRagEngine<'a> {
             };
         }
 
-        if (low.contains("persentase") || low.contains("proporsi") || low.contains("persen dari"))
-            && nums.len() >= 2
-        {
+        if percentage && !conceptual && nums.len() == 2 {
             let call = ToolCall {
                 tool: "calculate_percentage".to_string(),
                 args: JsonValue::object(vec![
@@ -448,7 +515,7 @@ fn match_greeting_or_identity(low_query: &str) -> Option<&'static str> {
         || normalized.contains("apa yang bisa kamu")
     {
         return Some(
-            "Halo! Saya **Allstats AI**, asisten statistik Indonesia berbasis Pure Rust. Saya dapat membantu Anda mencari 12.922 konsep & klasifikasi resmi BPS (SDSN, SIRuSa, MSIND, KBLI 2025, KBJI 2026), menghitung pertumbuhan/persentase/uji statistik secara deterministik, serta menyusun ringkasan analisis bersitasi.",
+            "Halo! Saya **Allstats AI**, asisten statistik Indonesia berbasis Pure Rust. Saya dapat membantu Anda mencari konsep & klasifikasi resmi BPS (SDSN, SIRuSa, MSIND, KBLI 2025, KBJI 2026), menghitung pertumbuhan/persentase/uji statistik secara deterministik, serta menyusun ringkasan analisis bersitasi.",
         );
     }
 

@@ -41,6 +41,14 @@ import numpy as np
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+import torch.utils.checkpoint
+
+if __package__:
+    from .sft_contract import SYSTEM, valid_dialog, turn_keys
+    from .checkpoint_state import sha256, verified_state, sidecar_for
+else:
+    from sft_contract import SYSTEM, valid_dialog, turn_keys
+    from checkpoint_state import sha256, verified_state, sidecar_for
 
 BPE_PAD_ID = 0
 BPE_UNK_ID = 1
@@ -350,12 +358,18 @@ class AllstatsBpeTokenizer:
         self.sha256: str = hashlib.sha256(raw_bytes).hexdigest()
         raw = json.loads(raw_bytes.decode("utf-8"))
         merges_raw = raw["merges"]
+        if raw["vocab_size"] != BPE_BASE_VOCAB + len(merges_raw):
+            raise ValueError("BPE vocabulary size does not match merge count")
         self.vocab_bytes: List[bytes] = [b"<pad>", b"<unk>", b"<bos>", b"<eos>"] + [
             bytes([b]) for b in range(256)
         ]
         self.merge_ranks: Dict[Tuple[int, int], int] = {}
         for rank, pair in enumerate(merges_raw):
-            a, b = int(pair[0]), int(pair[1])
+            if len(pair) != 2 or not all(type(x) is int and 4 <= x < len(self.vocab_bytes) for x in pair):
+                raise ValueError(f"Invalid BPE references at rank {rank}")
+            a, b = pair
+            if (a, b) in self.merge_ranks:
+                raise ValueError(f"Duplicate BPE merge at rank {rank}")
             self.vocab_bytes.append(self.vocab_bytes[a] + self.vocab_bytes[b])
             self.merge_ranks[(a, b)] = rank
         self._piece_cache: Dict[str, List[int]] = {}
@@ -655,6 +669,7 @@ def save_allstats_safetensors(
     seed: int,
     tokenizer_sha256: str = "",
     stage_mode: str = "",
+    sft_provenance: Optional[Dict[str, Any]] = None,
 ) -> None:
     """Atomically writes `.safetensors` with `[in, out]` transposed Linear weights matching Rust 1:1."""
     named: Dict[str, torch.Tensor] = {}
@@ -709,19 +724,18 @@ def save_allstats_safetensors(
         meta_payload["tokenizer_sha256"] = str(tokenizer_sha256)
     if stage_mode:
         meta_payload["stage_mode"] = str(stage_mode)
+    if sft_provenance:
+        meta_payload["sft_provenance"] = json.dumps(sft_provenance, sort_keys=True)
     header: Dict[str, object] = {"__metadata__": meta_payload}
 
-    chunks: List[bytes] = []
     offset = 0
     for name in sorted(named.keys()):
-        raw_bytes = named[name].numpy().astype("<f4", copy=False).tobytes()
-        end = offset + len(raw_bytes)
+        end = offset + 4 * named[name].numel()
         header[name] = {
             "dtype": "F32",
             "shape": list(named[name].shape),
             "data_offsets": [offset, end],
         }
-        chunks.append(raw_bytes)
         offset = end
 
     header_bytes = json.dumps(header, separators=(",", ":")).encode("utf-8")
@@ -730,8 +744,8 @@ def save_allstats_safetensors(
     with tmp_path.open("wb") as f:
         f.write(struct.pack("<Q", len(header_bytes)))
         f.write(header_bytes)
-        for c in chunks:
-            f.write(c)
+        for name in sorted(named):
+            named[name].numpy().astype("<f4", copy=False).tofile(f)
     os.replace(tmp_path, path)
 
 
@@ -740,12 +754,14 @@ def load_allstats_safetensors_into(
     model: AllstatsTransformerDecoder,
     expected_tokenizer_sha256: Optional[str] = None,
 ) -> Dict[str, str]:
-    raw = Path(path).read_bytes()
-    if len(raw) < 8:
-        raise ValueError(f"Invalid safetensors file (too short): {path}")
-    hlen = struct.unpack("<Q", raw[:8])[0]
-    hdr = json.loads(raw[8 : 8 + hlen].decode("utf-8"))
-    buf = raw[8 + hlen :]
+    with Path(path).open("rb") as f:
+        size = os.fstat(f.fileno()).st_size
+        if size < 8:
+            raise ValueError(f"Invalid safetensors file (too short): {path}")
+        hlen = struct.unpack("<Q", f.read(8))[0]
+        if not 0 < hlen <= min(size - 8, 100_000_000):
+            raise ValueError("Invalid safetensors header length")
+        hdr = json.loads(f.read(hlen))
     meta = {str(k): str(v) for k, v in (hdr.get("__metadata__") or {}).items()}
 
     if "allstats_config" in meta:
@@ -757,7 +773,9 @@ def load_allstats_safetensors_into(
                 f"Checkpoint vocab_size mismatch: checkpoint={ckpt_vocab} vs model={model_vocab}"
             )
 
-    if expected_tokenizer_sha256 and meta.get("tokenizer_sha256"):
+    if expected_tokenizer_sha256 and not meta.get("tokenizer_sha256"):
+        raise ValueError("Missing tokenizer_sha256 in checkpoint")
+    if expected_tokenizer_sha256:
         if meta["tokenizer_sha256"] != str(expected_tokenizer_sha256):
             raise ValueError(
                 f"Tokenizer SHA-256 mismatch: checkpoint={meta['tokenizer_sha256']} "
@@ -765,35 +783,35 @@ def load_allstats_safetensors_into(
             )
 
     expected_sd = model.state_dict()
-    loaded_sd: Dict[str, torch.Tensor] = {}
-    for k, info in hdr.items():
-        if k == "__metadata__":
-            continue
-        if not isinstance(info, dict) or "data_offsets" not in info or "shape" not in info:
-            raise ValueError(f"Invalid safetensors tensor header for '{k}' in {path}")
-        dtype_str = str(info.get("dtype", "F32"))
-        if dtype_str != "F32":
-            raise ValueError(f"Unsupported tensor dtype '{dtype_str}' for '{k}' in {path}")
-        s, e = info["data_offsets"]
-        arr = torch.frombuffer(bytearray(buf[s:e]), dtype=torch.float32).view(info["shape"]).clone()
-        if k != "token_emb.weight" and k.endswith(".weight"):
-            arr = arr.transpose(0, 1).contiguous()
-        loaded_sd[k] = arr
-
-    missing = sorted(set(expected_sd.keys()) - set(loaded_sd.keys()))
-    unexpected = sorted(set(loaded_sd.keys()) - set(expected_sd.keys()))
-    if missing or unexpected:
-        raise RuntimeError(
-            f"Safetensors state_dict mismatch in {path}: missing={missing}, unexpected={unexpected}"
-        )
-    for k, exp_t in expected_sd.items():
-        if tuple(loaded_sd[k].shape) != tuple(exp_t.shape):
-            raise RuntimeError(
-                f"Safetensors shape mismatch for '{k}' in {path}: "
-                f"expected={tuple(exp_t.shape)}, got={tuple(loaded_sd[k].shape)}"
-            )
-
-    model.load_state_dict(loaded_sd, strict=True)
+    if set(hdr) - {"__metadata__"} != set(expected_sd):
+        raise RuntimeError(f"Safetensors state_dict mismatch in {path}")
+    layout = []
+    for key, param in expected_sd.items():
+        info = hdr[key]
+        transpose = key != "token_emb.weight" and key.endswith(".weight")
+        shape = list(param.shape)[::-1] if transpose else list(param.shape)
+        if info["dtype"] != "F32" or info["shape"] != shape:
+            raise ValueError(f"Invalid shape or dtype for {key}")
+        start, end = info["data_offsets"]
+        if end - start != param.numel() * 4:
+            raise ValueError(f"Invalid size for {key}")
+        layout.append((start, end, key, transpose))
+    cursor = 0
+    for start, end, key, _ in sorted(layout):
+        if start != cursor:
+            raise ValueError(f"Invalid tensor offsets for {key}")
+        cursor = end
+    if 8 + hlen + cursor != size:
+        raise ValueError("Checkpoint size mismatch")
+    # Validate the entire layout before copying one tensor at a time.
+    with Path(path).open("rb") as f, torch.no_grad():
+        f.seek(8 + hlen)
+        for start, end, key, transpose in sorted(layout):
+            data = np.fromfile(f, dtype="<f4", count=(end-start)//4)
+            if not np.isfinite(data).all():
+                raise ValueError(f"Non-finite checkpoint tensor {key}")
+            tensor = torch.from_numpy(data).view(hdr[key]["shape"])
+            expected_sd[key].copy_(tensor.T if transpose else tensor)
     return meta
 
 
@@ -802,13 +820,7 @@ def train_state_path_for(ckpt_path: Path) -> Path:
 
 
 def resolve_train_state_path(ckpt_path: Path) -> Path:
-    primary = train_state_path_for(ckpt_path)
-    if primary.exists():
-        return primary
-    alt = ckpt_path.with_suffix(".train_state.pt")
-    if alt.exists():
-        return alt
-    return primary
+    return sidecar_for(ckpt_path)
 
 
 def save_train_state(path: Path, payload: Dict[str, object]) -> None:
@@ -970,9 +982,9 @@ def _encode_chat_messages(
     last_assistant_only: bool = False,
     pad_to_seq_len: bool = True,
 ) -> Optional[Tuple[List[int], List[int]]]:
-    valid_msgs = [m for m in messages if isinstance(m, dict)]
-    if not valid_msgs:
+    if not valid_dialog(messages):
         return None
+    valid_msgs = messages
     last_asst_idx = max(
         (idx for idx, m in enumerate(valid_msgs) if str(m.get("role", "")).lower() == "assistant"),
         default=-1,
@@ -993,19 +1005,10 @@ def _encode_chat_messages(
     ids.append(BPE_EOS_ID)
     masked.append(not ends_with_asst)
 
-    if len(ids) > seq_len + 1 and all(masked[1 : seq_len + 1]):
-        first_unmasked = next((idx for idx, m in enumerate(masked) if not m), None)
-        if first_unmasked is not None:
-            ctx_keep = max(1, seq_len // 3)
-            start = max(0, first_unmasked - ctx_keep)
-            full_ids = ids[start : start + seq_len + 1]
-            full_mask = masked[start : start + seq_len + 1]
-        else:
-            full_ids = ids[: seq_len + 1]
-            full_mask = masked[: seq_len + 1]
-    else:
-        full_ids = ids[: seq_len + 1]
-        full_mask = masked[: seq_len + 1]
+    # Never supervise a partial reply or silently replace the final user turn.
+    if len(ids) > seq_len + 1:
+        return None
+    full_ids, full_mask = ids, masked
     if len(full_ids) < 4:
         return None
     inp = full_ids[:-1]
@@ -1031,8 +1034,9 @@ def _read_jsonl_records(jsonl_path: Path, limit: int = 0) -> List[Dict[str, Any]
             if not s:
                 continue
             rec = json.loads(s)
-            if isinstance(rec, dict):
-                records.append(rec)
+            if not isinstance(rec, dict):
+                raise ValueError(f"Expected a JSON object in {jsonl_path}")
+            records.append(rec)
     return records
 
 
@@ -1128,12 +1132,15 @@ def _verify_zero_record_overlap(
     val_records: List[Dict[str, Any]],
     kind: str,
 ) -> None:
+    train_turns: Set[bytes] = set()
     train_hashes: Set[str] = set()
     train_fams: Set[str] = set()
     train_docs: Set[str] = set()
     for rec in train_records:
         c_hash, _, fam, doc = _record_leakage_keys(rec, kind)
         train_hashes.add(c_hash)
+        if kind.lower() == "sft" and valid_dialog(rec.get("messages")):
+            train_turns.update(turn_keys(rec["messages"]))
         if fam is not None:
             train_fams.add(fam)
         if doc is not None:
@@ -1144,6 +1151,8 @@ def _verify_zero_record_overlap(
     doc_hits = 0
     for rec in val_records:
         c_hash, _, fam, doc = _record_leakage_keys(rec, kind)
+        if train_turns and valid_dialog(rec.get("messages")) and not train_turns.isdisjoint(turn_keys(rec["messages"])):
+            raise ValueError("Train/Val leakage detected in SFT assistant prompt history")
         if c_hash in train_hashes:
             dup_hits += 1
         if fam is not None and fam in train_fams:
@@ -1180,26 +1189,7 @@ def _sft_record_to_pair(
         return _encode_chat_messages(
             rec["messages"], tokenizer, seq_len, pad_to_seq_len=pad_to_seq_len
         )
-    txt = str(rec.get("text") or "").strip()
-    if not txt:
-        return None
-    topic = rec.get("indicator") or rec.get("scheme") or rec.get("topic") or "statistik"
-    doc_id = rec.get("document_id") or rec.get("source_document_id") or "bps"
-    msgs = [
-        {
-            "role": "system",
-            "content": "Anda adalah Allstats AI, asisten statistik resmi Indonesia.",
-        },
-        {
-            "role": "user",
-            "content": f"Jelaskan definisi atau keterangan mengenai {topic}.",
-        },
-        {
-            "role": "assistant",
-            "content": f"{txt} [{doc_id}]",
-        },
-    ]
-    return _encode_chat_messages(msgs, tokenizer, seq_len, pad_to_seq_len=pad_to_seq_len)
+    raise ValueError("SFT requires messages. Build the SFT mix first instead of training on raw documents.")
 
 
 def build_sft_pairs_from_records(
@@ -1350,7 +1340,7 @@ def _encode_dpo_triple_record(
         if not prompt_txt:
             return None, "invalid"
         p_msgs: List[Dict[str, str]] = [
-            {"role": "system", "content": "Anda adalah Allstats AI, asisten statistik resmi Indonesia."},
+            {"role": "system", "content": SYSTEM},
             {"role": "user", "content": prompt_txt},
         ]
     else:
@@ -1766,6 +1756,8 @@ def main() -> None:
     parser.add_argument("--export-parity-json", default="")
     args = parser.parse_args()
 
+    if args.batch_size <= 0 or args.grad_accum <= 0:
+        raise ValueError("Batch size and accumulation must be positive")
     if args.init_from and args.resume:
         raise ValueError("Cannot specify both --init-from and --resume in the same run.")
 
@@ -1798,6 +1790,8 @@ def main() -> None:
     amp_dtype = torch.bfloat16 if (use_amp and torch.cuda.is_bf16_supported()) else torch.float16
     use_grad_scaler = bool(use_amp and amp_dtype == torch.float16)
 
+    if args.mode == "sft" and args.family == "base" and not (args.init_from or args.resume):
+        raise ValueError("Base SFT requires a pretrained --init-from or --resume checkpoint")
     tokenizer = AllstatsBpeTokenizer(Path(args.tokenizer))
     cfg = dict(LLM_PRESETS[args.family])
     cfg["vocab_size"] = tokenizer.vocab_size
@@ -1833,24 +1827,10 @@ def main() -> None:
                 f"Resume membutuhkan sidecar training state: {state_pt_path} "
                 "(gunakan --init-from untuk memuat bobot saja pada awal stage)"
             )
-        resume_state = torch.load(state_pt_path, map_location="cpu", weights_only=False)
-        if str(resume_state.get("tokenizer_sha256", "")) != tokenizer.sha256:
-            raise ValueError(
-                f"Tokenizer SHA-256 mismatch pada {state_pt_path}: "
-                f"state={resume_state.get('tokenizer_sha256')} vs tokenizer={tokenizer.sha256}"
-            )
-        if int(resume_state.get("vocab_size", -1)) != tokenizer.vocab_size:
-            raise ValueError(
-                f"Vocab mismatch pada {state_pt_path}: "
-                f"state={resume_state.get('vocab_size')} vs tokenizer={tokenizer.vocab_size}"
-            )
-        if str(resume_state.get("stage_mode", "")) != args.mode:
-            raise ValueError(
-                f"Stage mode mismatch pada --resume ({state_pt_path}): "
-                f"state={resume_state.get('stage_mode')} vs --mode={args.mode} "
-                "(gunakan --init-from untuk transisi antar-stage)"
-            )
-        resumed_step = int(resume_state.get("scheduler_step", meta.get("step", "0")))
+        resume_state = verified_state(
+            resume_path, tokenizer_sha=tokenizer.sha256, family=args.family, seq_len=seq_len, mode=args.mode
+        )
+        resumed_step = int(resume_state["scheduler_step"])
         ref_source = str(resume_state.get("ref_source", ""))
         print(f"Resumed full training state from {args.resume} (step={resumed_step})")
 
@@ -1977,6 +1957,18 @@ def main() -> None:
         )
     elif args.mode == "sft":
         sft_src = Path(args.sft_jsonl) if args.sft_jsonl else Path(args.train_jsonl)
+        sft_identity = {
+            "train": sha256(sft_src), "validation": sha256(Path(args.sft_val_jsonl)) if args.sft_val_jsonl else "",
+            "packing": sft_packing, "limit": doc_limit, "seed": args.seed, "loss": "token_mean_v1",
+            "auto_val": not args.sft_val_jsonl and args.eval_every > 0,
+            "batch_size": args.batch_size, "grad_accum": args.grad_accum,
+        }
+        sft_identity["parent_sha256"] = (
+            sha256(Path(args.init_from)) if args.init_from else
+            (resume_state or {}).get("sft_identity", {}).get("parent_sha256", "")
+        )
+        if resume_state is not None and resume_state.get("sft_identity") != sft_identity:
+            raise ValueError("Missing or changed SFT dataset or objective on resume")
         if args.sft_val_jsonl:
             sft_val_src = Path(args.sft_val_jsonl)
             if not sft_val_src.exists():
@@ -1985,7 +1977,6 @@ def main() -> None:
                 raise ValueError(f"--sft-jsonl dan --sft-val-jsonl menunjuk file yang sama: {sft_src}")
             sft_train_recs = _read_jsonl_records(sft_src, limit=doc_limit)
             sft_val_recs = _read_jsonl_records(sft_val_src, limit=doc_limit)
-            _verify_zero_record_overlap(sft_train_recs, sft_val_recs, kind="SFT")
         else:
             raw_sft_recs = _read_jsonl_records(sft_src, limit=doc_limit)
             sft_train_recs, sft_val_recs = _dedup_and_split_records(
@@ -1995,6 +1986,7 @@ def main() -> None:
                 val_cap=128,
                 want_val=(args.eval_every > 0),
             )
+        _verify_zero_record_overlap(sft_train_recs, sft_val_recs, kind="SFT")
         sft_train = build_sft_pairs_from_records(
             sft_train_recs, tokenizer, seq_len, label="SFT-train", pad_to_seq_len=(not sft_packing)
         )
@@ -2005,6 +1997,8 @@ def main() -> None:
             if sft_val_recs
             else []
         )
+        if len(sft_train) != len(sft_train_recs) or len(sft_val) != len(sft_val_recs):
+            raise ValueError("Invalid or overlength SFT dialogs. Rebuild mix with the same tokenizer and seq_len.")
         _verify_zero_encoded_overlap(sft_train, sft_val, kind="SFT")
         if len(sft_train) < 1:
             raise RuntimeError("Not enough SFT train pairs loaded")
@@ -2110,7 +2104,8 @@ def main() -> None:
         if "np_rng_bit_generator_state" in resume_state:
             np_rng.bit_generator.state = resume_state["np_rng_bit_generator_state"]
         if "np_global_rng_state" in resume_state:
-            np.random.set_state(resume_state["np_global_rng_state"])
+            name, keys, pos, has_gauss, cached = resume_state["np_global_rng_state"]
+            np.random.set_state((name, np.asarray(keys, dtype=np.uint32), pos, has_gauss, cached))
         if "torch_rng_state" in resume_state:
             torch.random.set_rng_state(resume_state["torch_rng_state"])
         if torch.cuda.is_available() and resume_state.get("cuda_rng_state") is not None:
@@ -2129,6 +2124,9 @@ def main() -> None:
     )
     _copy_stream = torch.cuda.Stream(device=device) if device.type == "cuda" else None
     prefetcher: Optional[_CudaAsyncBatchPrefetcher] = None
+    # Prefetch may run several draws ahead. Only checkpoint consumed RNG states.
+    draw_states = queue.SimpleQueue()
+    consumed_rng_state = np_rng.bit_generator.state
     total_train_batches = args.steps * args.grad_accum
     if _copy_stream is not None and total_train_batches > 0:
         if args.mode == "pretrain" and pretrain_sampler is not None:
@@ -2142,6 +2140,7 @@ def main() -> None:
                 assert pretrain_sampler is not None
                 with rng_lock:
                     starts = pretrain_sampler.sample_starts(args.batch_size, np_rng)
+                    draw_states.put(np_rng.bit_generator.state)
                 pretrain_sampler.fill_into(_pretrain_slots_np[slot], starts)
 
             prefetcher = _CudaAsyncBatchPrefetcher(
@@ -2173,6 +2172,7 @@ def main() -> None:
                     ix = torch.as_tensor(
                         np_rng.integers(0, sft_train_x.size(0), size=args.batch_size), dtype=torch.long
                     )
+                    draw_states.put(np_rng.bit_generator.state)
                 tup = _sft_slots[slot]
                 torch.index_select(sft_train_x, 0, ix, out=tup[0])
                 torch.index_select(sft_train_y, 0, ix, out=tup[1])
@@ -2207,7 +2207,9 @@ def main() -> None:
         from_val: bool = False, batch_rng: Optional[np.random.Generator] = None
     ) -> Tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor], Optional[torch.Tensor]]:
         if not from_val and batch_rng is None and prefetcher is not None:
+            nonlocal consumed_rng_state
             gpu_tup = prefetcher.next_batch()
+            consumed_rng_state = draw_states.get_nowait()
             if args.mode == "pretrain":
                 t = gpu_tup[0]
                 return t[:, :-1], t[:, 1:], None, None
@@ -2314,13 +2316,14 @@ def main() -> None:
             return None
         model.eval()
         val_rng = np.random.default_rng(args.seed + 99991)
-        tot = 0.0
-        n_b = max(1, args.eval_batches)
-        for _ in range(n_b):
-            loss, _ = compute_batch_loss(from_val=True, batch_rng=val_rng)
-            tot += float(loss.item())
+        tot = weight = 0.0
+        for _ in range(max(1, args.eval_batches)):
+            loss, count = compute_batch_loss(from_val=True, batch_rng=val_rng)
+            n = count.item() if args.mode == "sft" else 1
+            tot += loss.item() * n
+            weight += n
         model.train()
-        return tot / float(n_b)
+        return tot / max(1, weight)
 
     out_path = Path(args.output)
     out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -2336,10 +2339,13 @@ def main() -> None:
             args.seed,
             tokenizer_sha256=tokenizer.sha256,
             stage_mode=args.mode,
+            sft_provenance=sft_identity if args.mode == "sft" else None,
         )
         with rng_lock:
-            np_rng_state = np_rng.bit_generator.state
+            np_rng_state = consumed_rng_state if prefetcher is not None else np_rng.bit_generator.state
+        name, keys, pos, has_gauss, cached = np.random.get_state()
         state_payload: Dict[str, object] = {
+            "checkpoint_sha256": sha256(out_path),
             "optimizer_state_dict": optimizer.state_dict(),
             "scaler_state_dict": scaler.state_dict() if use_grad_scaler else None,
             "scheduler_step": step_num,
@@ -2349,7 +2355,7 @@ def main() -> None:
             "lr_min_ratio": min_lr_ratio,
             "py_rng_state": random.getstate(),
             "np_rng_bit_generator_state": np_rng_state,
-            "np_global_rng_state": np.random.get_state(),
+            "np_global_rng_state": (name, keys.tolist(), pos, has_gauss, cached),
             "torch_rng_state": torch.random.get_rng_state(),
             "cuda_rng_state": torch.cuda.get_rng_state_all() if torch.cuda.is_available() else None,
             "tokenizer_sha256": tokenizer.sha256,
@@ -2359,12 +2365,16 @@ def main() -> None:
             "seq_len": seq_len,
             "seed": args.seed,
         }
+        if args.mode == "sft":
+            state_payload["sft_identity"] = sft_identity
         if ref_model is not None:
             state_payload["ref_source"] = ref_source
             state_payload["ref_model_state_dict"] = {
                 k: v.detach().cpu() for k, v in ref_model.state_dict().items()
             }
-        save_train_state(train_state_path_for(out_path), state_payload)
+        save_train_state(resolve_train_state_path(out_path), state_payload)
+        # A completion marker from an earlier run cannot describe the new weights.
+        out_path.with_suffix(".done.json").unlink(missing_ok=True)
 
     model.train()
     t0 = time.perf_counter()
@@ -2389,13 +2399,23 @@ def main() -> None:
                 step_ans_t = torch.zeros((), dtype=torch.long, device=device)
                 for _ in range(args.grad_accum):
                     loss, mb_ans_t = compute_batch_loss(from_val=False)
+                    # Accumulate against a fixed denominator, then correct to the
+                    # actual number of supervised tokens once per optimizer step.
                     scaled_loss = loss / args.grad_accum
+                    if args.mode == "sft":
+                        scaled_loss = scaled_loss * (mb_ans_t / (args.batch_size * seq_len))
                     if use_grad_scaler:
                         scaler.scale(scaled_loss).backward()
                     else:
                         scaled_loss.backward()
                     accum_loss_t.add_(scaled_loss.detach())
                     step_ans_t.add_(mb_ans_t.detach())
+                if args.mode == "sft":
+                    factor = (args.grad_accum * args.batch_size * seq_len) / step_ans_t.clamp_min(1)
+                    accum_loss_t.mul_(factor)
+                    for param in raw_model.parameters():
+                        if param.grad is not None:
+                            param.grad.mul_(factor)
                 if use_grad_scaler:
                     scaler.unscale_(optimizer)
                     torch.nn.utils.clip_grad_norm_(raw_model.parameters(), 1.0)
@@ -2406,7 +2426,7 @@ def main() -> None:
                     optimizer.step()
 
                 total_step = g_step + 1
-                do_eval = args.eval_every > 0 and (step + 1) % args.eval_every == 0
+                do_eval = args.eval_every > 0 and ((step + 1) % args.eval_every == 0 or step + 1 == args.steps)
                 do_save = args.save_every > 0 and (step + 1) % args.save_every == 0 and (step + 1) < args.steps
                 do_log = step == 0 or (step + 1) % log_every == 0 or step + 1 == args.steps or do_eval
                 vl: Optional[float] = None
@@ -2477,13 +2497,18 @@ def main() -> None:
             x_eval = torch.tensor([sample_ids], dtype=torch.long, device=device)
             logits_fp32 = raw_model.float()(x_eval)[0, -1, :].detach().cpu().tolist()
         parity_payload = {
+            "checkpoint_sha256": sha256(out_path),
+            "tokenizer_sha256": tokenizer.sha256,
+            "step": final_step,
             "prompt": sample_prompt,
             "input_ids": sample_ids,
             "last_token_logits": logits_fp32,
         }
         parity_path = Path(args.export_parity_json)
         parity_path.parent.mkdir(parents=True, exist_ok=True)
-        parity_path.write_text(json.dumps(parity_payload), encoding="utf-8")
+        tmp = parity_path.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(parity_payload, allow_nan=False), encoding="utf-8")
+        os.replace(tmp, parity_path)
         print(f"[Parity] Fixture tersimpan -> {parity_path}", flush=True)
 
 

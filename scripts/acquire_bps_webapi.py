@@ -742,7 +742,11 @@ def main() -> None:
     parser.add_argument("--env-file", default="", help="Optional .env file containing BPS_API_KEY (never logged)")
     parser.add_argument("--domains", default="0000,6400,6409")
     parser.add_argument("--all-provinces", action="store_true", help="Auto-discover all BPS provinces + 0000 + 6409")
-    parser.add_argument("--preset-v3", action="store_true", help="Massive v0.3 preset (38 provinces, static/dynamic tables, 450 PDFs)")
+    parser.add_argument("--preset-v3", action="store_true", help="Massive v0.3 preset (38 provinces, static/dynamic tables, 320+ PDFs)")
+    parser.add_argument("--preset-v4", action="store_true", help="Comprehensive v0.4 preset (38 provinces, deeper periods/vervar, 480+ PDFs)")
+    parser.add_argument("--dyn-vervars", type=int, default=20, help="Max row entities (vervar) per dynamic variable")
+    parser.add_argument("--dyn-turvars", type=int, default=4, help="Max derived subcategories (turvar) per dynamic variable")
+    parser.add_argument("--dyn-periods", type=int, default=6, help="Max time periods kept per dynamic series")
     parser.add_argument("--brs-pages", type=int, default=5)
     parser.add_argument("--pub-pages", type=int, default=5)
     parser.add_argument("--ind-pages", type=int, default=3)
@@ -765,7 +769,24 @@ def main() -> None:
     if not api_key:
         raise SystemExit("Error: BPS_API_KEY tidak ditemukan. Set $env:BPS_API_KEY, --api-key, atau --env-file.")
 
-    if args.preset_v3:
+    if args.preset_v4:
+        args.all_provinces = True
+        args.brs_pages = max(args.brs_pages, 15)
+        args.pub_pages = max(args.pub_pages, 15)
+        args.ind_pages = max(args.ind_pages, 6)
+        args.news_pages = max(args.news_pages, 6)
+        args.statictable_pages = max(args.statictable_pages, 6)
+        args.dyn_vars = max(args.dyn_vars, 12)
+        args.dyn_vervars = max(args.dyn_vervars, 32)
+        args.dyn_turvars = max(args.dyn_turvars, 6)
+        args.dyn_periods = max(args.dyn_periods, 10)
+        args.glosarium_pages = max(args.glosarium_pages, 20)
+        args.extract_pdf = True
+        args.max_pdfs = max(args.max_pdfs, 480)
+        args.max_pages_per_pdf = max(args.max_pages_per_pdf, 45)
+        args.pdf_workers = max(args.pdf_workers, 6)
+        args.delay = min(args.delay, 0.05)
+    elif args.preset_v3:
         args.all_provinces = True
         args.brs_pages = max(args.brs_pages, 10)
         args.pub_pages = max(args.pub_pages, 10)
@@ -1233,9 +1254,9 @@ def main() -> None:
 
     # 5C. Data Dinamis Query Builder (Verbalized Prose + Structured Numeric Facts)
     dyn_coverage_summary: Dict[str, Any] = {
-        "vervar_limit": 20,
-        "turvar_limit": 4,
-        "periods_limit": 6,
+        "vervar_limit": int(args.dyn_vervars),
+        "turvar_limit": int(args.dyn_turvars),
+        "periods_limit": int(args.dyn_periods),
         "variables_processed": 0,
         "vervar_truncated_vars": 0,
         "turvar_truncated_vars": 0,
@@ -1314,7 +1335,14 @@ def main() -> None:
                 if merged_payload:
                     cov: Dict[str, Any] = {}
                     p_recs, n_facts = verbalize_dynamic_table(
-                        dom, dom_label, vitem, merged_payload, coverage_out=cov
+                        dom,
+                        dom_label,
+                        vitem,
+                        merged_payload,
+                        max_vervars=int(args.dyn_vervars),
+                        max_turvars=int(args.dyn_turvars),
+                        max_periods=int(args.dyn_periods),
+                        coverage_out=cov,
                     )
                     dyn_coverage_summary["variables_processed"] += 1
                     if cov.get("vervar_truncated"):

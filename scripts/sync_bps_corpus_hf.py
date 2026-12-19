@@ -9,28 +9,17 @@ Reads `HF_TOKEN` from environment or `.env` (never prints or stores secrets).
 from __future__ import annotations
 
 import argparse
-import hashlib
+import tempfile
 import os
 from pathlib import Path
 import sys
 from typing import List
 
 
-DEFAULT_FILES = (
-    "train.jsonl",
-    "validation.jsonl",
-    "bps_reasoning_ifeval_sft.jsonl",
-    "corpus_stats.json",
-    "processed_manifest.json",
-)
-
-
-def _sha256_file(path: Path) -> str:
-    h = hashlib.sha256()
-    with path.open("rb") as f:
-        for chunk in iter(lambda: f.read(1024 * 1024), b""):
-            h.update(chunk)
-    return h.hexdigest()
+if __package__:
+    from .corpus_splits import CORPUS_FILES as DEFAULT_FILES, MANIFEST, digest, export_manifest, verify_files
+else:
+    from corpus_splits import CORPUS_FILES as DEFAULT_FILES, MANIFEST, digest, export_manifest, verify_files
 
 
 def _load_hf_token() -> str:
@@ -81,13 +70,28 @@ def main() -> None:
         raise ValueError(f"Invalid --repo-id (expected namespace/name): {args.repo_id}")
 
     corpus_dir = args.corpus_dir if args.corpus_dir is not None else Path(f"data/processed/{args.corpus_version}")
+    def print_plan(pairs):
+        print(f"Sync plan -> hf://datasets/{args.repo_id} (private={not args.public}, corpus={args.corpus_version})")
+        for local_p, remote_p in pairs:
+            mb = local_p.stat().st_size / (1024 * 1024)
+            print(f"  - {remote_p:<46} | {mb:>6.2f} MB | sha256={digest(local_p)[:16]}...")
+
     pairs = collect_corpus_files(corpus_dir, args.corpus_version, include_test=args.include_test)
-
-    print(f"Sync plan -> hf://datasets/{args.repo_id} (private={not args.public}, corpus={args.corpus_version}):")
-    for local_p, remote_p in pairs:
-        mb = local_p.stat().st_size / (1024 * 1024)
-        print(f"  - {remote_p:<46} | {mb:>6.2f} MB | sha256={_sha256_file(local_p)[:16]}...")
-
+    if (corpus_dir / "test.jsonl").is_file():
+        pairs = [(p, r) for p, r in pairs if p.name != MANIFEST]
+        remote_manifest = f"{args.corpus_version}/{MANIFEST}"
+        if args.dry_run:
+            with tempfile.TemporaryDirectory() as temp:
+                manifest = Path(temp) / MANIFEST
+                export_manifest(corpus_dir, manifest)
+                print_plan(pairs + [(manifest, remote_manifest)])
+            print("Dry-run complete (no network upload performed).")
+            return
+        export_manifest(corpus_dir, corpus_dir / MANIFEST)
+        pairs.append((corpus_dir / MANIFEST, remote_manifest))
+    elif not verify_files(corpus_dir):
+        raise ValueError("Source needs test.jsonl or a verified split_manifest.json")
+    print_plan(pairs)
     if args.dry_run:
         print("Dry-run complete (no network upload performed).")
         return
@@ -98,21 +102,16 @@ def main() -> None:
         sys.exit(1)
 
     try:
-        from huggingface_hub import HfApi
+        from huggingface_hub import HfApi, CommitOperationAdd
     except ImportError as exc:
         raise ImportError("Paket `huggingface_hub` belum terpasang. Jalankan: pip install -U huggingface_hub") from exc
 
     api = HfApi(token=token)
     api.create_repo(repo_id=args.repo_id, repo_type="dataset", private=(not args.public), exist_ok=True)
-    for local_p, remote_p in pairs:
-        print(f"Uploading {remote_p}...", flush=True)
-        api.upload_file(
-            path_or_fileobj=str(local_p),
-            path_in_repo=remote_p,
-            repo_id=args.repo_id,
-            repo_type="dataset",
-            commit_message=f"Sync {remote_p}",
-        )
+    operations = [CommitOperationAdd(path_in_repo=remote, path_or_fileobj=str(local))
+                  for local, remote in pairs]
+    api.create_commit(repo_id=args.repo_id, repo_type="dataset", operations=operations,
+                      commit_message=f"Sync verified corpus {args.corpus_version}")
     print(f"Done! Set di Colab Tahap 2: HF_CORPUS_REPO = \"{args.repo_id}\"")
 
 

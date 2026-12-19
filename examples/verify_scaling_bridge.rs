@@ -75,25 +75,53 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         (qdec.f32_equivalent_bytes() as f64) / (qdec.memory_bytes().max(1) as f64)
     );
 
-    if Path::new(parity_path).exists() {
+    {
+        let sha = allstats_ai::datasets::sha256_file(st_path)?;
+        let tok_sha = allstats_ai::datasets::sha256_file(bpe_path)?;
+        if meta.get("tokenizer_sha256") != Some(&tok_sha) {
+            return Err("BPE SHA-256 mismatch or missing checkpoint metadata".into());
+        }
         let raw = fs::read_to_string(parity_path)?;
         let parsed = JsonValue::parse(&raw)?;
+        if parsed.get("checkpoint_sha256").and_then(JsonValue::as_str) != Some(sha.as_str())
+            || parsed.get("tokenizer_sha256").and_then(JsonValue::as_str) != Some(tok_sha.as_str())
+            || parsed
+                .get("step")
+                .and_then(JsonValue::as_usize)
+                .ok_or("missing parity step")?
+                != meta
+                    .get("step")
+                    .ok_or("missing checkpoint step")?
+                    .parse::<usize>()?
+        {
+            return Err("Parity fixture does not match checkpoint, step or tokenizer".into());
+        }
         let ids: Vec<usize> = parsed
             .get("input_ids")
             .and_then(JsonValue::as_array)
             .ok_or("parity JSON missing input_ids")?
             .iter()
-            .filter_map(JsonValue::as_usize)
-            .collect();
+            .map(JsonValue::as_usize)
+            .collect::<Option<_>>()
+            .ok_or("invalid input id")?;
         let py_logits: Vec<f32> = parsed
             .get("last_token_logits")
             .and_then(JsonValue::as_array)
             .ok_or("parity JSON missing last_token_logits")?
             .iter()
-            .filter_map(JsonValue::as_f32)
-            .collect();
+            .map(JsonValue::as_f32)
+            .collect::<Option<_>>()
+            .ok_or("invalid logits")?;
 
         let vocab = dec.config.vocab_size;
+        if ids.is_empty()
+            || ids.len() > dec.config.max_seq_len
+            || ids.iter().any(|&x| x >= vocab)
+            || py_logits.len() != vocab
+            || py_logits.iter().any(|x| !x.is_finite())
+        {
+            return Err("Invalid parity dimensions, IDs or logits".into());
+        }
         let rust_logits_all = no_grad(|| dec.forward_logits(std::slice::from_ref(&ids)))?.data();
         let offset = (ids.len() - 1) * vocab;
         let rust_last = &rust_logits_all.data[offset..offset + vocab];
@@ -101,6 +129,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let mut max_abs_diff = 0.0_f32;
         for (&r, &p) in rust_last.iter().zip(py_logits.iter()) {
             let d = (r - p).abs();
+            if !d.is_finite() {
+                return Err("Non-finite logit".into());
+            }
             if d > max_abs_diff {
                 max_abs_diff = d;
             }
@@ -130,13 +161,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         println!(
             "Rust FP32 CachedDecoder <-> INT8 QuantizedDecoder (Send+Sync): MSE={mse:.3e} | max_abs={q_max_abs:.3e} | cos_sim={cos:.6}"
         );
-        if cos <= 0.995 {
+        if !cos.is_finite() || cos <= 0.995 {
             return Err(format!("INT8 decoder cosine similarity too low: {cos}").into());
         }
     }
 
-    if Path::new(bpe_path).exists() {
+    {
         let tok = BpeTokenizer::load_from_file(bpe_path)?;
+        if tok.vocab_size() != dec.config.vocab_size {
+            return Err("Tokenizer vocabulary mismatch".into());
+        }
         println!(
             "Loaded BpeTokenizer '{bpe_path}' (vocab_size={})",
             tok.vocab_size()

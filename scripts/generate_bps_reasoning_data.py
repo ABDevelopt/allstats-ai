@@ -550,6 +550,125 @@ def build_from_processed_corpus(
     return sft_rows
 
 
+def _decimal_median_and_spread(vals: List[Decimal]) -> Tuple[Decimal, Decimal, Decimal, Decimal]:
+    s = sorted(vals)
+    n = len(s)
+    med = s[n // 2] if n % 2 == 1 else ((s[n // 2 - 1] + s[n // 2]) / Decimal(2)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+    rng = s[-1] - s[0]
+    mean = sum(s, Decimal(0)) / Decimal(n)
+    var = sum(((v - mean) ** 2 for v in s), Decimal(0)) / Decimal(n)
+    std = var.sqrt().quantize(Decimal("0.01"), rounding=ROUND_HALF_UP) if var > 0 else Decimal("0")
+    return med, rng, std, mean.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+
+
+def _classify_series_trend(vals: List[Decimal]) -> str:
+    if len(vals) < 2:
+        return "stabil"
+    ups = sum(1 for a, b in zip(vals, vals[1:]) if b > a)
+    downs = sum(1 for a, b in zip(vals, vals[1:]) if b < a)
+    if ups > 0 and downs == 0:
+        return "naik konsisten"
+    if downs > 0 and ups == 0:
+        return "menurun konsisten"
+    if vals[-1] > vals[0]:
+        return "fluktuatif dengan kecenderungan naik"
+    if vals[-1] < vals[0]:
+        return "fluktuatif dengan kecenderungan turun"
+    return "stabil atau kembali ke titik awal"
+
+
+def _emit_series_analytics_rows(
+    sft_rows: List[Dict[str, Any]],
+    *,
+    doc_id: str,
+    fam_id: str,
+    split: str,
+    version: str,
+    dom: str,
+    ind: str,
+    ent_desc: str,
+    cat_desc: str,
+    unit: str,
+    ctx_header: str,
+    dec_pts: List[Tuple[str, Decimal]],
+    digest: str,
+) -> None:
+    if len(dec_pts) < 3:
+        return
+    vals = [v for _, v in dec_pts]
+    u_str = f" {unit}" if unit else ""
+    med, rng_v, std_v, mean_v = _decimal_median_and_spread(vals)
+    trend_lbl = _classify_series_trend(vals)
+    max_pt = max(dec_pts, key=lambda x: x[1])
+    min_pt = min(dec_pts, key=lambda x: x[1])
+    p_first, v_first = dec_pts[0]
+    p_last, v_last = dec_pts[-1]
+
+    cagr_line = ""
+    if v_first > Decimal("0") and v_last > Decimal("0") and len(dec_pts) >= 3:
+        n_steps = len(dec_pts) - 1
+        ratio_f = float(v_last / v_first)
+        cagr_pct = Decimal(str(((ratio_f ** (1.0 / n_steps)) - 1.0) * 100.0)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+        cagr_line = f"\n4. Laju pertumbuhan rata-rata per periode (CAGR {n_steps} langkah) = {_fmt_signed_decimal(cagr_pct)}%."
+
+    if int(digest[:4], 16) % 2 == 0:
+        q_spread = (
+            f"{ctx_header}\n\n"
+            f"Hitung median, rentang (maks - min), simpangan baku populasi, serta tentukan pola tren keseluruhan "
+            f"selama {len(dec_pts)} periode tersebut."
+        )
+        a_spread = (
+            f"Analisis sebaran dan tren:\n"
+            f"1. Median dari {len(dec_pts)} periode = {_fmt_decimal(med)}{u_str} (mean = {_fmt_decimal(mean_v)}{u_str}).\n"
+            f"2. Rentang = {_fmt_decimal(max_pt[1])} ({max_pt[0]}) - {_fmt_decimal(min_pt[1])} ({min_pt[0]}) = {_fmt_decimal(rng_v)}{u_str}.\n"
+            f"3. Simpangan baku populasi = {_fmt_decimal(std_v)}{u_str}; pola pergerakan: {trend_lbl}.{cagr_line} [{doc_id}]"
+        )
+        sft_rows.append(
+            {
+                "messages": [
+                    {"role": "system", "content": SYS_PROMPT},
+                    {"role": "user", "content": q_spread},
+                    {"role": "assistant", "content": a_spread},
+                ],
+                "source": "bps_stat_spread_cot",
+                "category": "reasoning",
+                "lang": "id",
+                "source_document_id": doc_id,
+                "family_id": fam_id,
+                "split": split,
+                "version": version,
+            }
+        )
+    else:
+        rows_md = "\n".join(f"| {p} | {_fmt_decimal(v)}{u_str} |" for p, v in dec_pts)
+        q_md = (
+            f"Sajikan deret indikator '{ind}' ({ent_desc}, {cat_desc}, sumber: {dom}) berikut "
+            f"ke dalam tabel Markdown 2 kolom (`Periode | Nilai`), lalu beri 1 kalimat kesimpulan tren.\n\n"
+            f"Data mentah ({doc_id}): " + "; ".join(f"{p}={_fmt_decimal(v)}{u_str}" for p, v in dec_pts)
+        )
+        a_md = (
+            f"| Periode | Nilai |\n|---|---:|\n{rows_md}\n\n"
+            f"Kesimpulan: Dari {p_first} ({_fmt_decimal(v_first)}{u_str}) ke {p_last} ({_fmt_decimal(v_last)}{u_str}), "
+            f"pergerakan indikator tercatat {trend_lbl} dengan rentang {_fmt_decimal(rng_v)}{u_str}. [{doc_id}]"
+        )
+        sft_rows.append(
+            {
+                "messages": [
+                    {"role": "system", "content": SYS_PROMPT},
+                    {"role": "user", "content": q_md},
+                    {"role": "assistant", "content": a_md},
+                ],
+                "source": "bps_table_markdown",
+                "category": "bps",
+                "lang": "id",
+                "source_document_id": doc_id,
+                "family_id": fam_id,
+                "split": split,
+                "version": version,
+            }
+        )
+
+
 def build_from_dynamic_facts(
     facts_path: Path,
     max_facts: int,
@@ -563,6 +682,7 @@ def build_from_dynamic_facts(
         return raw_recs, sft_rows
 
     manifest_version = _read_manifest_version(facts_path)
+    split_groups: Dict[Tuple[str, str, str, str, str], List[Dict[str, Any]]] = {}
     accepted = 0
     with facts_path.open("r", encoding="utf-8") as f:
         for line in f:
@@ -739,6 +859,68 @@ def build_from_dynamic_facts(
                 total_sum=total_sum,
                 digest=digest,
             )
+            _emit_series_analytics_rows(
+                sft_rows,
+                doc_id=doc_id,
+                fam_id=fam_id,
+                split=split,
+                version=version,
+                dom=dom,
+                ind=ind,
+                ent_desc=ent_desc,
+                cat_desc=cat_desc,
+                unit=unit,
+                ctx_header=ctx_header,
+                dec_pts=dec_pts,
+                digest=digest,
+            )
+            grp_key = (split, dom, ind, p2, unit)
+            split_groups.setdefault(grp_key, []).append(
+                {"doc_id": doc_id, "fam_id": fam_id, "label": f"{ent_desc} ({cat_desc})", "val": v2}
+            )
+
+    # Emit split-isolated cross-entity comparison SFT (never crosses train/validation/test)
+    for (g_split, g_dom, g_ind, g_p, g_unit), items in sorted(split_groups.items()):
+        uniq_items: Dict[str, Dict[str, Any]] = {}
+        for it in items:
+            uniq_items.setdefault(it["label"], it)
+        if len(uniq_items) < 2:
+            continue
+        ranked = sorted(uniq_items.values(), key=lambda x: x["val"], reverse=True)[:5]
+        if ranked[0]["val"] == ranked[1]["val"]:
+            continue
+        u_str = f" {g_unit}" if g_unit else ""
+        lines_ctx = [f"- {it['label']}: {_fmt_decimal(it['val'])}{u_str} [{it['doc_id']}]" for it in ranked]
+        top_it, sec_it, low_it = ranked[0], ranked[1], ranked[-1]
+        gap = top_it["val"] - sec_it["val"]
+        q_cmp = (
+            f"Perbandingan Data BPS {g_dom} (Indikator: {g_ind}, Periode: {g_p}):\n"
+            + "\n".join(lines_ctx)
+            + "\n\nTentukan peringkat tertinggi dan terendah, hitung selisih antara peringkat 1 dan peringkat 2, lalu sebutkan ID sumber."
+        )
+        a_cmp = (
+            f"Hasil perbandingan ({g_p}):\n"
+            f"1. Peringkat tertinggi: {top_it['label']} sebesar {_fmt_decimal(top_it['val'])}{u_str} [{top_it['doc_id']}].\n"
+            f"2. Peringkat terendah pada daftar: {low_it['label']} sebesar {_fmt_decimal(low_it['val'])}{u_str} [{low_it['doc_id']}].\n"
+            f"3. Selisih peringkat 1 dan 2 = {_fmt_decimal(top_it['val'])} - {_fmt_decimal(sec_it['val'])} = {_fmt_decimal(gap)}{u_str}."
+        )
+        sft_rows.append(
+            {
+                "messages": [
+                    {"role": "system", "content": SYS_PROMPT},
+                    {"role": "user", "content": q_cmp},
+                    {"role": "assistant", "content": a_cmp},
+                ],
+                "source": "bps_cross_compare_cot",
+                "category": "reasoning",
+                "lang": "id",
+                "source_document_id": top_it["doc_id"],
+                "source_document_ids": [it["doc_id"] for it in ranked],
+                "family_id": f"cmp:{g_split}:{_deterministic_digest(g_dom + g_ind + g_p, digest_size=6)}",
+                "split": g_split,
+                "version": manifest_version,
+            }
+        )
 
     return raw_recs, sft_rows
 

@@ -1,0 +1,134 @@
+{
+  "meta": {
+    "format": "allstats_safetensors_v1",
+    "allstats_config": "{\"vocab_size\":24000,\"d_model\":1024,\"n_layers\":22,\"n_heads\":16,\"ffn_dim\":2816,\"max_seq_len\":4096,\"rope_base\":10000.0,\"rms_eps\":1e-05}",
+    "step": "18000",
+    "seed": "42",
+    "trainer": "pytorch_gpu_scaling_bridge"
+  },
+  "torch": "2.5.1+cpu",
+  "params": 331789312,
+  "tensors": 201,
+  "sha256": {
+    "checkpoints\\allstats_base_sft.safetensors": "9881bf475e0907395fd1368c2ed217b2a72abae767a53475c1937c733575c771",
+    "checkpoints\\bpe_v0.3_code.json": "55105d4aca25fa6146676fb4b1f3aceb0fad233f8cb68d4e58c33666b1ec16f5",
+    "checkpoints\\allstats_base_parity.json": "7d472087b1306c2036839beea731582d90598b594354b70ef5e45bc4d021a396"
+  },
+  "probes": 44,
+  "failed": [],
+  "merges": 23740,
+  "ids_match": true,
+  "max_abs": 0.005045652389526367,
+  "cosine": 0.9999998807907104,
+  "top1": [
+    1053,
+    1053
+  ],
+  "checks": [
+    [
+      "chat",
+      [
+        {
+          "after": 0,
+          "max_abs": 4.76837158203125e-06,
+          "same_top": true
+        },
+        {
+          "after": 5,
+          "max_abs": 4.76837158203125e-06,
+          "same_top": true
+        }
+      ]
+    ],
+    [
+      "instruction",
+      [
+        {
+          "after": 0,
+          "max_abs": 4.410743713378906e-06,
+          "same_top": true
+        },
+        {
+          "after": 5,
+          "max_abs": 4.76837158203125e-06,
+          "same_top": true
+        }
+      ]
+    ],
+    [
+      "math",
+      [
+        {
+          "after": 0,
+          "max_abs": 4.291534423828125e-06,
+          "same_top": true
+        },
+        {
+          "after": 5,
+          "max_abs": 5.4836273193359375e-06,
+          "same_top": true
+        }
+      ]
+    ],
+    [
+      "domain",
+      [
+        {
+          "after": 0,
+          "max_abs": 0.0,
+          "same_top": true
+        },
+        {
+          "after": 5,
+          "max_abs": 7.152557373046875e-06,
+          "same_top": true
+        }
+      ]
+    ],
+    [
+      "uncertainty",
+      [
+        {
+          "after": 0,
+          "max_abs": 0.0,
+          "same_top": true
+        },
+        {
+          "after": 5,
+          "max_abs": 5.4836273193359375e-06,
+          "same_top": true
+        }
+      ]
+    ],
+    [
+      "memory",
+      [
+        {
+          "after": 0,
+          "max_abs": 5.4836273193359375e-06,
+          "same_top": true
+        },
+        {
+          "after": 5,
+          "max_abs": 8.344650268554688e-06,
+          "same_top": true
+        }
+      ]
+    ],
+    [
+      "follow",
+      [
+        {
+          "after": 0,
+          "max_abs": 5.304813385009766e-06,
+          "same_top": true
+        },
+        {
+          "after": 5,
+          "max_abs": 6.67572021484375e-06,
+          "same_top": true
+        }
+      ]
+    ]
+  ]
+}

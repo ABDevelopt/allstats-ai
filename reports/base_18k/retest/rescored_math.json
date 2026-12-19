@@ -1,0 +1,72 @@
+[
+  {
+    "question": "Jumlah angkatan kerja di suatu kabupaten adalah 200.000 orang dan yang menganggur 10.000 orang. Berapa persen Tingkat Pengangguran Terbukanya? Jawab angkanya saja.",
+    "old": 200000.0,
+    "new": 200000.0,
+    "expected": 5.0,
+    "passed": false
+  },
+  {
+    "question": "Produksi padi meningkat dari 100 ton pada 2024 menjadi 125 ton pada 2025. Berapa persen pertumbuhan produksinya?",
+    "old": 4264.0,
+    "new": 4264.0,
+    "expected": 25.0,
+    "passed": false
+  },
+  {
+    "question": "Sebuah toko menjual 15 buku seharga Rp20.000 per buku. Berapa total ribu rupiah hasil penjualannya (contoh: 300)?",
+    "old": null,
+    "new": null,
+    "expected": 300.0,
+    "passed": false
+  },
+  {
+    "question": "Rata-rata nilai 4 siswa adalah 80. Jika 3 siswa pertama masing-masing mendapat nilai 70, 80, dan 90, berapa nilai siswa keempat?",
+    "old": 80.0,
+    "new": 80.0,
+    "expected": 80.0,
+    "passed": true
+  },
+  {
+    "question": "Harga barang naik dari 400 menjadi 500. Berapa persen kenaikannya?",
+    "old": null,
+    "new": null,
+    "expected": 25.0,
+    "passed": false
+  },
+  {
+    "question": "Jika sebuah desa memiliki 1.200 penduduk dan 60% di antaranya usia produktif, berapa jumlah penduduk usia produktif tersebut?",
+    "old": 7849.0,
+    "new": 7849.0,
+    "expected": 720.0,
+    "passed": false
+  },
+  {
+    "question": "IHK naik dari 120 pada bulan lalu menjadi 126 pada bulan ini. Berapa persen laju inflasinya?",
+    "old": 0.9,
+    "new": 0.9,
+    "expected": 5.0,
+    "passed": false
+  },
+  {
+    "question": "PDRB Atas Dasar Harga Berlaku Rp3.000 triliun dan Atas Dasar Harga Konstan Rp2.400 triliun. Berapa deflator implisit PDRB (skala tahun dasar=100)?",
+    "old": -2026.0,
+    "new": -2026.0,
+    "expected": 125.0,
+    "passed": false
+  },
+  {
+    "question": "Diberikan 5 data sampel terurut: 10, 12, 14, 18, 26. Berapa median data tersebut?",
+    "old": 5.0,
+    "new": 5.0,
+    "expected": 14.0,
+    "passed": false
+  },
+  {
+    "question": "Suatu indikator berskala dengan rata-rata 50 dan simpangan baku 5. Berapakah nilai z-score untuk pengamatan bernilai 60?",
+    "old": 2.0,
+    "new": 0.5,
+    "expected": 2.0,
+    "passed": false
+  }
+]

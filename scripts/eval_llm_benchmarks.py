@@ -38,6 +38,7 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
+from sft_contract import SYSTEM
 from train_gpu_llm import (  # noqa: E402
     AllstatsBpeTokenizer,
     AllstatsTransformerDecoder,
@@ -189,6 +190,22 @@ BUILTIN_GSM8K_ID: List[Dict[str, Any]] = [
         "q": "Jika sebuah desa memiliki 1.200 penduduk dan 60% di antaranya usia produktif, berapa jumlah penduduk usia produktif tersebut?",
         "ans": 720.0,
     },
+    {
+        "q": "IHK naik dari 120 pada bulan lalu menjadi 126 pada bulan ini. Berapa persen laju inflasinya?",
+        "ans": 5.0,
+    },
+    {
+        "q": "PDRB Atas Dasar Harga Berlaku Rp3.000 triliun dan Atas Dasar Harga Konstan Rp2.400 triliun. Berapa deflator implisit PDRB (skala tahun dasar=100)?",
+        "ans": 125.0,
+    },
+    {
+        "q": "Diberikan 5 data sampel terurut: 10, 12, 14, 18, 26. Berapa median data tersebut?",
+        "ans": 14.0,
+    },
+    {
+        "q": "Suatu indikator berskala dengan rata-rata 50 dan simpangan baku 5. Berapakah nilai z-score untuk pengamatan bernilai 60?",
+        "ans": 2.0,
+    },
 ]
 
 BUILTIN_MBPP: List[Dict[str, Any]] = [
@@ -337,7 +354,7 @@ def resolve_chat_mode(
 
 def format_chat_prompt(user_msg: str) -> str:
     return (
-        "<|system|>\nAnda adalah Allstats AI, asisten statistik resmi Indonesia yang jujur, ringkas, dan bersumber.\n<|end|>\n"
+        f"<|system|>\n{SYSTEM}\n<|end|>\n"
         f"<|user|>\n{user_msg}\n<|end|>\n<|assistant|>\n"
     )
 
@@ -489,6 +506,7 @@ def run_python_tests(code: str, tests: List[str], timeout_s: float = 2.5) -> boo
 
 
 _NUM_TOKEN_RE = re.compile(r"(?<![\d.,])(?:-)?\d+(?:[.,]\d+)*")
+_VALUE_RE = re.compile(rf"({_NUM_TOKEN_RE.pattern})(?:\s*/\s*({_NUM_TOKEN_RE.pattern}))?")
 _YEAR_PROSE_RE = re.compile(
     r"(?i)\b(?:tahun|thn|sensus|periode|pada|sejak|hingga|sampai)\s+(?:19|20)\d{2}\b"
 )
@@ -538,8 +556,13 @@ def extract_all_numbers(text: str) -> List[float]:
     if not text or not text.strip():
         return []
     vals: List[float] = []
-    for tok in _NUM_TOKEN_RE.findall(text):
-        v = _parse_localized_number(tok)
+    for match in _VALUE_RE.finditer(text):
+        v = _parse_localized_number(match[1])
+        if match[2] is not None:
+            den = _parse_localized_number(match[2])
+            if v is None or not den:
+                return []
+            v /= den
         if v is not None and math.isfinite(v):
             vals.append(v)
     return vals
@@ -718,8 +741,8 @@ def load_hf_extras(
     extra_mbpp: List[Dict[str, Any]] = []
     load_status: Dict[str, Dict[str, Any]] = {
         "openai/gsm8k": {"loaded": 0, "error": None},
-        "mbpp": {"loaded": 0, "error": None},
-        "indolem/IndoMMLU": {"loaded": 0, "error": None},
+        "google-research-datasets/mbpp": {"loaded": 0, "error": None},
+        "SeaEval/indommlu": {"loaded": 0, "error": None},
     }
     try:
         from datasets import load_dataset
@@ -746,7 +769,7 @@ def load_hf_extras(
         print(f"  [Warn] Lewati HF openai/gsm8k ({exc})", flush=True)
 
     try:
-        ds_m = load_dataset("mbpp", "sanitized", split="test", streaming=True)
+        ds_m = load_dataset("google-research-datasets/mbpp", "sanitized", split="test", streaming=True)
         for row in ds_m:
             prompt = str(row.get("prompt") or row.get("text") or "").strip()
             tests = row.get("test_list") or []
@@ -754,26 +777,35 @@ def load_hf_extras(
                 extra_mbpp.append({"prompt": prompt, "tests": [str(t) for t in tests]})
             if len(extra_mbpp) >= limit:
                 break
-        load_status["mbpp"]["loaded"] = len(extra_mbpp)
+        load_status["google-research-datasets/mbpp"]["loaded"] = len(extra_mbpp)
     except Exception as exc:
-        load_status["mbpp"]["error"] = str(exc)
-        print(f"  [Warn] Lewati HF mbpp ({exc})", flush=True)
+        load_status["google-research-datasets/mbpp"]["error"] = str(exc)
+        print(f"  [Warn] Lewati HF google-research-datasets/mbpp ({exc})", flush=True)
 
-    try:
-        ds_i = load_dataset("indolem/IndoMMLU", split="test", streaming=True)
-        for row in ds_i:
-            q = str(row.get("soal") or row.get("question") or "").strip()
-            opts = row.get("jawaban") or row.get("choices") or []
-            key = str(row.get("kunci") or row.get("answer") or "").strip().upper()
-            idx_map = {"A": 0, "B": 1, "C": 2, "D": 3, "E": 4}
-            if q and isinstance(opts, list) and key in idx_map and idx_map[key] < len(opts):
-                extra_mc.append({"q": q, "choices": [str(o) for o in opts], "ans": idx_map[key]})
-            if len(extra_mc) >= limit:
-                break
-        load_status["indolem/IndoMMLU"]["loaded"] = len(extra_mc)
-    except Exception as exc:
-        load_status["indolem/IndoMMLU"]["error"] = str(exc)
-        print(f"  [Warn] Lewati HF indolem/IndoMMLU ({exc})", flush=True)
+    idx_map = {"A": 0, "B": 1, "C": 2, "D": 3, "E": 4}
+    last_mc_err: Optional[str] = None
+    for mc_repo, mc_split in (("SeaEval/indommlu", "test"), ("ahmedselhady/IndoMMLU", "train")):
+        try:
+            ds_i = load_dataset(mc_repo, split=mc_split, streaming=True)
+            for row in ds_i:
+                q = str(row.get("soal") or row.get("question") or "").strip()
+                opts = row.get("jawaban") or row.get("choices") or []
+                key_raw = str(row.get("kunci") or row.get("answer") or "").strip().upper()
+                m_key = re.match(r"^\(?([A-E])\)?", key_raw)
+                key = m_key.group(1) if m_key else key_raw
+                if q and isinstance(opts, list) and key in idx_map and idx_map[key] < len(opts):
+                    clean_opts = [re.sub(r"^\([A-Ea-e]\)\s*", "", str(o).strip()) for o in opts]
+                    extra_mc.append({"q": q, "choices": clean_opts, "ans": idx_map[key]})
+                if len(extra_mc) >= limit:
+                    break
+            load_status["SeaEval/indommlu"]["loaded"] = len(extra_mc)
+            last_mc_err = None
+            break
+        except Exception as exc:
+            last_mc_err = str(exc)
+    if last_mc_err and not extra_mc:
+        load_status["SeaEval/indommlu"]["error"] = last_mc_err
+        print(f"  [Warn] Lewati HF IndoMMLU ({last_mc_err})", flush=True)
 
     return extra_mc, extra_gsm, extra_mbpp, load_status
 

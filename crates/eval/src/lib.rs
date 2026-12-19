@@ -119,6 +119,16 @@ mod tests {
         let bm25 = Bm25Index::build(recs.clone());
         let report = run_allstats_bench(&bm25, None, &recs);
         assert_eq!(report.categories.len(), 10);
-        assert!(report.summary_passed >= 9, "{}", report.to_markdown());
+        // The sample corpus has none of the independent QA/method gold IDs.
+        for cat in &report.categories {
+            if matches!(cat.category.as_str(), "StatQA-ID" | "StatMethod-ID") {
+                assert_eq!(cat.score, 0.0);
+                assert!(cat
+                    .error_notes
+                    .iter()
+                    .all(|n| n.contains("Missing held-out")));
+            }
+        }
+        assert!(report.summary_passed >= 7, "{}", report.to_markdown());
     }
 }

@@ -1,4 +1,3 @@
-use allstats_ai::datasets::{load_jsonl, OntologyRecord};
 use allstats_ai::embedding::{
     rrf_fuse, Bm25Index, ContextReranker, DenseRetriever, MetadataFilter,
 };
@@ -6,25 +5,6 @@ use allstats_ai::tokenizer::BpeTokenizer;
 use allstats_ai::transformer::TransformerEncoder;
 use std::path::Path;
 use std::time::Instant;
-
-fn load_full_corpus() -> Vec<OntologyRecord> {
-    let mut all = Vec::new();
-    for path in [
-        "data/processed/allstats_v0.1/train.jsonl",
-        "data/processed/allstats_v0.1/validation.jsonl",
-        "data/processed/allstats_v0.1/test.jsonl",
-    ] {
-        let p = Path::new(path);
-        if p.exists() {
-            all.extend(load_jsonl(p).expect("valid processed jsonl"));
-        }
-    }
-    if all.is_empty() {
-        eprintln!("Error: no processed corpus found under data/processed/allstats_v0.1/. Run build_corpus first.");
-        std::process::exit(1);
-    }
-    all
-}
 
 fn run_query(
     query: &str,
@@ -82,6 +62,7 @@ fn main() {
     let mut i = 0usize;
     while i < args.len() {
         match args[i].as_str() {
+            "--corpus-dir" => i += 2,
             "--scheme" if i + 1 < args.len() => {
                 filter.scheme = Some(args[i + 1].clone());
                 has_filter = true;
@@ -109,7 +90,9 @@ fn main() {
     }
 
     let load_t0 = Instant::now();
-    let records = load_full_corpus();
+    let records = allstats_ai::Corpus::load()
+        .expect("failed to load corpus")
+        .records;
     let bm25 = Bm25Index::build(records);
 
     let enc_path = Path::new("checkpoints/allstats_embed_micro.json");

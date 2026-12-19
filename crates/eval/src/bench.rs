@@ -26,8 +26,8 @@ pub fn run_allstats_bench(
         eval_stat_sim(bm25, dense),
         eval_stat_retrieval(bm25, dense, heldout_test_records),
         eval_stat_context(&tools, bm25),
-        eval_stat_qa(&engine, bm25),
-        eval_stat_method(&engine, bm25),
+        eval_grounding(&engine, heldout_test_records, false),
+        eval_grounding(&engine, heldout_test_records, true),
         eval_stat_math(&tools),
         eval_stat_table(&tools),
         eval_stat_fact(&engine),
@@ -318,113 +318,130 @@ fn eval_stat_context(tools: &ToolRegistry<'_>, bm25: &Bm25Index) -> CategoryResu
     )
 }
 
-/// 4. StatQA-ID: grounded QA matching target ontology definitions & valid citations.
-fn eval_stat_qa(engine: &StatisticalRagEngine<'_>, bm25: &Bm25Index) -> CategoryResult {
-    let mut probes = Vec::new();
-    for rec in bm25
-        .records()
-        .iter()
-        .filter(|r| r.scheme == "msind" || r.scheme == "sdsn" || r.scheme == "kbli2025")
-        .step_by((bm25.len() / 12).max(1))
-        .take(10)
-    {
-        probes.push(rec);
-    }
+/// Independent probes for definitions and methodology. Each required phrase must
+/// occur on the same evidence line as the expected held-out document.
+type Probe = (&'static str, &'static str, &'static [&'static str]);
+const QA: &[Probe] = &[
+    (
+        "Berapa batas usia dalam jumlah penduduk berumur 10 tahun ke atas?",
+        "bps_concept_msind:10040",
+        &["10 tahun ke atas"],
+    ),
+    (
+        "Apa skala indeks kebahagiaan atau kepuasan hidup Indonesia?",
+        "bps_concept_msind:1974",
+        &["penduduk indonesia", "skala 0-100"],
+    ),
+    (
+        "Berapa tahun acuan arus migrasi risen antar provinsi?",
+        "bps_concept_msind:10077",
+        &["5 tahun yang lalu", "tempat tinggal sekarang"],
+    ),
+    (
+        "Apa ciri rumah tangga biasa atau ordinary household?",
+        "bps_concept_sirusa:k_1842",
+        &["tinggal bersama", "satu dapur"],
+    ),
+    (
+        "Apa indikator perekonomian masyarakat daerah tertinggal?",
+        "bps_concept_sirusa:k_1562",
+        &["penduduk miskin", "konsumsi per kapita"],
+    ),
+    (
+        "Apa satuan unmet need pelayanan kesehatan?",
+        "bps_concept_sirusa:k_2166",
+        &["tidak berobat jalan", "persen"],
+    ),
+];
+const METHODS: &[Probe] = &[
+    (
+        "Apa pembagi dalam rumus Return On Asset ROA?",
+        "bps_concept_msind:2473",
+        &["laba sebelum pajak", "rata-rata total aset"],
+    ),
+    (
+        "Bagaimana menghitung Net Interest Margin NIM?",
+        "bps_concept_msind:2474",
+        &["pendapatan bunga bersih", "rata-rata aktiva produktif"],
+    ),
+    (
+        "Bagaimana periode pembanding indeks nilai penjualan?",
+        "bps_concept_msind:10757",
+        &["tw n dibandingkan tw n-1"],
+    ),
+    (
+        "Bagaimana menghitung angka kematian spesifik ASDR?",
+        "bps_concept_msind:10064",
+        &["1000 penduduk", "kelompok umur yang sama"],
+    ),
+    (
+        "Apa yang dibandingkan indeks produksi subsektor pertanian?",
+        "bps_concept_msind:282",
+        &["nilai produksi", "dua waktu yang berbeda"],
+    ),
+];
 
-    let mut ok = 0usize;
-    let mut lats = Vec::new();
-    let mut notes = Vec::new();
-    for rec in &probes {
-        let q = if let Some(ref ind) = rec.indicator {
-            format!("apa definisi {ind}?")
-        } else {
-            format!(
-                "apa arti {}?",
-                rec.text
-                    .split_whitespace()
-                    .take(6)
-                    .collect::<Vec<_>>()
-                    .join(" ")
-            )
+fn check_grounding(
+    answer: &str,
+    citations: &[String],
+    target: &str,
+    facts: &[&str],
+) -> (bool, bool, bool) {
+    let ids = citations.iter().cloned().collect();
+    let format_ok = matches!(verify_citations(answer, &ids), Ok(n) if n > 0);
+    let tag = format!("[{target}]");
+    let source_ok = citations.iter().any(|id| id == target) && answer.contains(&tag);
+    let facts_ok = answer.lines().any(|line| {
+        let Some((_, evidence)) = line.split_once(&tag) else {
+            return false;
         };
-        let t0 = Instant::now();
-        let resp = engine.answer(&q, None);
-        lats.push(t0.elapsed().as_secs_f64() * 1000.0);
-
-        let valid_set: HashSet<String> = resp.citations.iter().cloned().collect();
-        let cites_ok =
-            verify_citations(&resp.answer, &valid_set).is_ok() && !resp.citations.is_empty();
-        if !resp.abstained && cites_ok {
-            ok += 1;
-        } else {
-            notes.push(format!("QA failed for {}", rec.document_id));
-        }
-    }
-
-    finish_binary_category(
-        "StatQA-ID",
-        "GroundedQA",
-        0.85,
-        ok,
-        probes.len().max(1),
-        &lats,
-        notes,
-    )
+        let evidence = evidence.to_lowercase();
+        facts.iter().all(|fact| evidence.contains(fact))
+    });
+    (format_ok, source_ok, facts_ok)
 }
 
-/// 5. StatMethod-ID: methodology & survey definitions (Susenas, Sakernas, KSA, Sensus, KBLI).
-fn eval_stat_method(engine: &StatisticalRagEngine<'_>, bm25: &Bm25Index) -> CategoryResult {
-    let method_terms = ["survei", "sensus", "klasifikasi", "indeks", "sampel"];
-    let mut queries = Vec::new();
-    for term in method_terms {
-        if let Some(rec) = bm25
-            .records()
-            .iter()
-            .find(|r| r.text.to_lowercase().contains(term))
-        {
-            queries.push((
-                format!(
-                    "jelaskan metodologi {}",
-                    rec.text
-                        .split_whitespace()
-                        .take(5)
-                        .collect::<Vec<_>>()
-                        .join(" ")
-                ),
-                rec.document_id.clone(),
+fn eval_grounding(
+    engine: &StatisticalRagEngine<'_>,
+    heldout: &[OntologyRecord],
+    method: bool,
+) -> CategoryResult {
+    let (name, metric, probes) = if method {
+        ("StatMethod-ID", "MethodAcc", METHODS)
+    } else {
+        ("StatQA-ID", "GroundedQA", QA)
+    };
+    let mut notes = Vec::new();
+    let mut lats = Vec::new();
+    let mut ok = 0;
+    for &(question, id, facts) in probes {
+        if !heldout.iter().any(|r| r.document_id == id) {
+            notes.push(format!("Missing held-out reference {id}"));
+            continue;
+        }
+        let start = Instant::now();
+        let resp = engine.answer(question, None);
+        lats.push(start.elapsed().as_secs_f64() * 1000.);
+        let (format, source, content) = check_grounding(&resp.answer, &resp.citations, id, facts);
+        if !resp.abstained && format && source && content {
+            ok += 1;
+        } else {
+            notes.push(format!(
+                "{id} format={format} source={source} facts={content}"
             ));
         }
     }
-    if queries.is_empty() {
-        queries.push((
-            "jelaskan konsep statistik".to_string(),
-            bm25.records()[0].document_id.clone(),
-        ));
-    }
+    finish_binary_category(name, metric, 0.85, ok, probes.len(), &lats, notes)
+}
 
-    let mut ok = 0usize;
-    let mut lats = Vec::new();
-    let mut notes = Vec::new();
-    for (q, _) in &queries {
-        let t0 = Instant::now();
-        let resp = engine.answer(q, None);
-        lats.push(t0.elapsed().as_secs_f64() * 1000.0);
-        if !resp.abstained && !resp.citations.is_empty() {
-            ok += 1;
-        } else {
-            notes.push(format!("Method QA abstained on '{q}'"));
-        }
-    }
-
-    finish_binary_category(
-        "StatMethod-ID",
-        "MethodAcc",
-        0.85,
-        ok,
-        queries.len(),
-        &lats,
-        notes,
-    )
+#[test]
+fn grounding_requires_correct_source_and_value() {
+    let ids = vec!["paper_42".to_string()];
+    let check = |text| check_grounding(text, &ids, "paper_42", &["1000 penduduk"]);
+    assert_eq!(check("[paper_42] 1000 penduduk"), (true, true, true));
+    assert_eq!(check("[paper_42] 100 penduduk"), (true, true, false));
+    assert_eq!(check("[paper_41] 1000 penduduk"), (false, false, false));
+    assert_eq!(check("1000 penduduk"), (false, false, false));
 }
 
 /// 6. StatMath-ID: exact deterministic tool calculations (target 99%).
