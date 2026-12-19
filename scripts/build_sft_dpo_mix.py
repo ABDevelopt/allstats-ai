@@ -2694,10 +2694,60 @@ def build_mixes(args: argparse.Namespace) -> Dict[str, Any]:
     anchor_pool = [r for r in bps_sft if str(r.get("source") or "").startswith("bps_anchor") or r.get("source") == "bps_dynamic_multiturn_switch"]
     anchor_quota = min(q_bps, len(anchor_pool), 120) if anchor_pool else 0
     sel_anchors = _draw_unique(anchor_pool, anchor_quota)
-    sel_bps = sel_anchors + _draw_unique(bps_sft, max(0, q_bps - len(sel_anchors)))
+    bps_id_rows = [r for r in bps_sft if r.get("lang") != "en"]
+    sel_bps = sel_anchors + _draw_unique(bps_id_rows, max(0, q_bps - len(sel_anchors)))
     sel_reason = _fill_cat_unique_first(reason_pool, q_reason, en_reason)
     sel_instr = _fill_cat_unique_first(instr_pool, q_instr, en_instr)
     sel_code = _fill_cat_unique_first(code_pool, q_code, en_code)
+
+    # Rebalance EN allowance toward categories whose ID pool hits max_copies before quota,
+    # keeping global EN usage <= en_cap (including BPS, which draws ID-first above).
+    def _cap_total(rows: List[Dict[str, Any]]) -> int:
+        id_n = sum(1 for r in rows if r.get("lang") != "en")
+        return len(rows) + id_n * (max_copies - 1)
+
+    cat_state = [
+        ("bps", bps_sft, sel_bps, q_bps),
+        ("reasoning", reason_pool, sel_reason, q_reason),
+        ("instruction", instr_pool, sel_instr, q_instr),
+        ("code", code_pool, sel_code, q_code),
+    ]
+    en_used = sum(1 for _, _, rows, _ in cat_state for r in rows if r.get("lang") == "en")
+    for _, pool, rows, goal in cat_state:
+        short = goal - _cap_total(rows)
+        if short > 0 and en_used < en_cap:
+            add_en = _draw_unique([r for r in pool if r.get("lang") == "en"], min(short, en_cap - en_used))
+            rows.extend(add_en)
+            en_used += len(add_en)
+    for _, pool, rows, goal in cat_state:
+        short = goal - _cap_total(rows)
+        if short <= 0:
+            continue
+        donors = []
+        for _, d_pool, d_rows, _ in cat_state:
+            if d_rows is rows:
+                continue
+            d_en_idx = [i for i, r in enumerate(d_rows) if r.get("lang") == "en"]
+            if not d_en_idx:
+                continue
+            d_id_avail = [r for r in d_pool if r.get("lang") != "en" and _sft_prompt_and_answer_sigs(r["messages"]) not in used_sigs]
+            if d_id_avail:
+                donors.append((len(d_id_avail), d_rows, d_en_idx, d_id_avail))
+        donors.sort(key=lambda x: x[0], reverse=True)
+        for _, d_rows, d_en_idx, d_id_avail in donors:
+            if short <= 0:
+                break
+            cand_en = [r for r in pool if r.get("lang") == "en" and _sft_prompt_and_answer_sigs(r["messages"]) not in used_sigs]
+            swap_n = min(short, len(d_en_idx), len(d_id_avail), len(cand_en))
+            if swap_n <= 0:
+                continue
+            new_en = _draw_unique(cand_en, swap_n)
+            repl_id = _draw_unique(d_id_avail, len(new_en))
+            drop_pos = set(d_en_idx[:len(repl_id)])
+            d_rows[:] = [r for i, r in enumerate(d_rows) if i not in drop_pos]
+            d_rows.extend(repl_id)
+            rows.extend(new_en[:len(repl_id)])
+            short = goal - _cap_total(rows)
 
     # Preserve each category budget. Report insufficient coverage instead of
     # backfilling missing skills from the largest (usually BPS) pool.
