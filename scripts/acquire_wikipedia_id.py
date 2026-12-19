@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import Any
 
 DEFAULT_OUT = Path("data/raw/wikipedia_id")
-USER_AGENT = "AllstatsAI-Research/0.1 (Indonesian Statistical Foundation Model Research)"
+USER_AGENT = "AllstatsAI-Research/0.2 (+https://github.com/ABDevelopt/allstats-ai)"
 
 ARTICLE_GROUPS = {
     "statistika_matematika": [
@@ -173,7 +173,7 @@ def sha256_file(path: Path) -> str:
 
 
 def fetch_article(
-    title: str, timeout: int = 20, retries: int = 3, backoff: float = 0.5
+    title: str, timeout: int = 20, retries: int = 3, backoff: float = 1.0
 ) -> list[dict]:
     params = urllib.parse.urlencode(
         {
@@ -215,11 +215,11 @@ def fetch_article(
             if isinstance(exc, urllib.error.HTTPError) and exc.code not in (429, 500, 502, 503, 504):
                 raise
             if attempt < bounded_retries:
-                wait_s = backoff * (attempt + 1)
+                wait_s = min(25.0, backoff * (2**attempt))
                 if isinstance(exc, urllib.error.HTTPError):
                     ra = exc.headers.get("Retry-After") if exc.headers else None
                     if ra and ra.isdigit():
-                        wait_s = min(5.0, max(wait_s, float(ra)))
+                        wait_s = min(25.0, max(wait_s, float(ra)))
                 time.sleep(wait_s)
                 continue
             raise
@@ -344,7 +344,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Acquire Indonesian Wikipedia articles")
     parser.add_argument("--out", type=Path, default=DEFAULT_OUT)
     parser.add_argument("--retries", type=int, default=3, help="Bounded retries per article fetch (0..10)")
-    parser.add_argument("--delay", type=float, default=0.08, help="Delay in seconds between article requests")
+    parser.add_argument("--delay", type=float, default=0.35, help="Delay in seconds between article requests")
     args = parser.parse_args()
 
     title_to_topic: dict[str, str] = {}
@@ -366,13 +366,25 @@ def main() -> None:
     missing_titles: list[str] = []
     article_revisions: dict[str, dict[str, Any]] = {}
 
+    consec_429 = 0
     for req_title in all_titles:
         try:
             pages = fetch_article(req_title, retries=args.retries)
+            consec_429 = 0
         except Exception as exc:
             err_str = f"{type(exc).__name__}: {exc}"
             failed_titles.append({"title": req_title, "reason": err_str})
             print(f"WARN failed title={req_title!r}: {err_str}", flush=True)
+            if isinstance(exc, urllib.error.HTTPError) and exc.code == 429:
+                consec_429 += 1
+                if consec_429 >= 5:
+                    print(
+                        f"WARN Wikipedia HTTP 429 beruntun ({consec_429}x); menghentikan sisa permintaan Wikipedia agar proses tidak stuck.",
+                        flush=True,
+                    )
+                    break
+            else:
+                consec_429 = 0
             time.sleep(max(0.0, args.delay))
             continue
 
