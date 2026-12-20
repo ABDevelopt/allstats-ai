@@ -2955,6 +2955,22 @@ def build_mixes(args: argparse.Namespace) -> Dict[str, Any]:
         enforced_sft.extend(_fill_quota(allowed, extra, rng))
 
     rng.shuffle(enforced_sft)
+    # Trim excess EN rows if a category shortfall lowers total below target_sft.
+    id_n = sum(1 for r in enforced_sft if r.get("lang") != "en")
+    en_n = len(enforced_sft) - id_n
+    if en_n > EN_RATIO_CAP * len(enforced_sft):
+        cap_d = Decimal(str(EN_RATIO_CAP))
+        max_en = int((Decimal(id_n) * cap_d) / (Decimal(1) - cap_d))
+        while max_en > 0 and max_en > EN_RATIO_CAP * (id_n + max_en):
+            max_en -= 1
+        en_to_drop = en_n - max_en
+        trimmed: List[Dict[str, Any]] = []
+        for r in enforced_sft:
+            if en_to_drop > 0 and r.get("lang") == "en":
+                en_to_drop -= 1
+                continue
+            trimmed.append(r)
+        enforced_sft = trimmed
 
     def _stats(rows: List[Dict[str, Any]]) -> Tuple[Dict[str, int], Dict[str, int], Dict[str, int]]:
         by_cat: Dict[str, int] = {}

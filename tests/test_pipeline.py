@@ -352,6 +352,34 @@ class NotebookTests(unittest.TestCase):
             self.assertNotIn("hanifabdlh/LaMini-Instruction-Indonesian-Google-Translated", called)
             self.assertNotIn("HuggingFaceH4/ultrafeedback_binarized", called)
 
+    def test_en_ratio_cap_holds_on_category_shortfall(self):
+        import argparse
+        import contextlib
+        import io
+        import build_sft_dpo_mix as builder
+
+        with tempfile.TemporaryDirectory() as d:
+            t = Path(d)
+            train = t / "train.jsonl"
+            rows = [{"document_id": f"bps_{i}", "family_id": f"f{i}",
+                     "text": f"Penjelasan statistik resmi wilayah nomor {i} untuk pengujian."} for i in range(40)]
+            train.write_text("\n".join(json.dumps(r) for r in rows), encoding="utf8")
+            en_code = [builder._make_sft(f"Write function {i}", f"def f{i}(): return {i}", "src", "code", lang="en", split="train") for i in range(900)]
+            args = argparse.Namespace(
+                bps_jsonl=str(train), bps_val_jsonl="", bps_reasoning_sft=None, bps_val_reasoning_sft="",
+                facts_jsonl=None, facts_val_jsonl="", paper_facts_jsonl=None, simpus_facts_jsonl=None,
+                puebi_jsonl=None, tutorial_jsonl=None, out_sft=str(t / "sft.jsonl"), out_sft_val="",
+                out_dpo=str(t / "dpo.jsonl"), out_dpo_val="", max_copies=1, category_tolerance=0.05,
+                target_sft=3000, target_dpo=10, val_ratio=0.05, seq_len=256, tokenizer="",
+                seed=42, hf_cache_dir="", no_hf_cache=True, no_hf=False,
+            )
+            with patch.object(builder, "_load_hf_sft_sources", return_value=([], [], en_code)), \
+                    patch.object(builder, "_load_hf_dpo_sources", return_value=[]), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                summary = builder.build_mixes(args)
+            self.assertLess(summary["sft_count"], 3000)
+            self.assertLessEqual(summary["sft_by_lang"].get("en", 0), builder.EN_RATIO_CAP * summary["sft_count"])
+
 
 class TrainingTests(unittest.TestCase):
     def test_cpu_resume_parity_and_bad_tokenizer(self):
