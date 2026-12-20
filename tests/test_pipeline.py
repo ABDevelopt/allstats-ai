@@ -169,6 +169,26 @@ class SyncTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Stale"):
             verified_state(ckpt)
 
+    def test_legacy_numpy_rng_state_loads_safely(self):
+        import numpy as np
+        import pickle
+
+        ckpt = self.make(self.local, 10)
+        state = verified_state(ckpt)
+        state["np_global_rng_state"] = np.random.get_state()
+        torch.save(state, sidecar_for(ckpt))
+        loaded = verified_state(ckpt)
+        self.assertEqual(loaded["np_global_rng_state"][1].dtype, np.uint32)
+
+        class _Disallowed:
+            def __reduce__(self):
+                return (eval, ("1+1",))
+
+        state["bad"] = _Disallowed()
+        torch.save(state, sidecar_for(ckpt))
+        with self.assertRaises(pickle.UnpicklingError):
+            verified_state(ckpt)
+
 
 class NotebookTests(unittest.TestCase):
     def test_tokenizer_before_mix_and_train_only_cache(self):

@@ -32,6 +32,7 @@ def sidecar_for(path: Path) -> Path:
 
 
 def verified_state(path: Path, *, tokenizer_sha=None, family=None, seq_len=None, mode=None) -> dict:
+    import numpy as np
     import torch
 
     meta = metadata(path)
@@ -46,8 +47,11 @@ def verified_state(path: Path, *, tokenizer_sha=None, family=None, seq_len=None,
         if (int(marker["step"]) != step or marker.get("ckpt_sha256") != checksum
                 or marker.get("tokenizer_sha256", tok) != tok):
             raise ValueError(f"Stale completion marker for {path}")
-    # Do not retry unrestricted pickle loading for legacy NumPy objects.
-    state = torch.load(sidecar_for(path), map_location="cpu", weights_only=True, mmap=True)
+    # Allowlist only legacy NumPy MT19937 RNG state globals; keep weights_only=True.
+    with torch.serialization.safe_globals([
+        np._core.multiarray._reconstruct, np.ndarray, np.dtype, np.dtypes.UInt32DType
+    ]):
+        state = torch.load(sidecar_for(path), map_location="cpu", weights_only=True, mmap=True)
     expected = {"scheduler_step": step, "tokenizer_sha256": tok, "checkpoint_sha256": checksum,
                 "stage_mode": meta["stage_mode"], "family": family, "seq_len": seq_len,
                 "vocab_size": json.loads(meta["allstats_config"])["vocab_size"]}
