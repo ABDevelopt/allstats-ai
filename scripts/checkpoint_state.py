@@ -52,7 +52,16 @@ def verified_state(path: Path, *, tokenizer_sha=None, family=None, seq_len=None,
         np._core.multiarray._reconstruct, np.ndarray, np.dtype, np.dtypes.UInt32DType
     ]):
         state = torch.load(sidecar_for(path), map_location="cpu", weights_only=True, mmap=True)
-    expected = {"scheduler_step": step, "tokenizer_sha256": tok, "checkpoint_sha256": checksum,
+    np_state = state.get("np_global_rng_state")
+    legacy_pre_sha = (
+        "checkpoint_sha256" not in state
+        and isinstance(np_state, tuple)
+        and len(np_state) == 5
+        and isinstance(np_state[1], np.ndarray)
+        and np_state[1].dtype == np.uint32
+    )
+    expected = {"scheduler_step": step, "tokenizer_sha256": tok,
+                "checkpoint_sha256": None if legacy_pre_sha else checksum,
                 "stage_mode": meta["stage_mode"], "family": family, "seq_len": seq_len,
                 "vocab_size": json.loads(meta["allstats_config"])["vocab_size"]}
     for key, value in expected.items():

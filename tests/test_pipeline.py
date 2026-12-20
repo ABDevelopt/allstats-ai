@@ -175,10 +175,26 @@ class SyncTests(unittest.TestCase):
 
         ckpt = self.make(self.local, 10)
         state = verified_state(ckpt)
+        # Pre-903b260 sidecars store ndarray MT19937 keys and omit checkpoint_sha256.
         state["np_global_rng_state"] = np.random.get_state()
+        del state["checkpoint_sha256"]
         torch.save(state, sidecar_for(ckpt))
         loaded = verified_state(ckpt)
         self.assertEqual(loaded["np_global_rng_state"][1].dtype, np.uint32)
+
+        # Stripping checkpoint_sha256 from a new-format sidecar must still fail.
+        name, keys, pos, has_gauss, cached = loaded["np_global_rng_state"]
+        state["np_global_rng_state"] = (name, keys.tolist(), pos, has_gauss, cached)
+        torch.save(state, sidecar_for(ckpt))
+        with self.assertRaisesRegex(ValueError, "checkpoint_sha256"):
+            verified_state(ckpt)
+
+        # Present but mismatched checkpoint_sha256 on a legacy sidecar must still fail.
+        state["np_global_rng_state"] = np.random.get_state()
+        state["checkpoint_sha256"] = "0" * 64
+        torch.save(state, sidecar_for(ckpt))
+        with self.assertRaisesRegex(ValueError, "checkpoint_sha256"):
+            verified_state(ckpt)
 
         class _Disallowed:
             def __reduce__(self):
