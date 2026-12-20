@@ -293,6 +293,65 @@ class NotebookTests(unittest.TestCase):
         self.assertEqual(dpo_bufs, [500, 500])
         self.assertGreaterEqual(rel.call_count, 10)
 
+    def test_hf_gdrive_cache_reuse_and_partial_guard(self):
+        import contextlib
+        import io
+        import build_sft_dpo_mix as builder
+
+        with tempfile.TemporaryDirectory() as d:
+            cache_dir = Path(d) / "hf_cache"
+
+            class _FakeDS:
+                def __init__(self, repo):
+                    self.repo = repo
+
+                def shuffle(self, seed, buffer_size):
+                    return self
+
+                def __iter__(self):
+                    if self.repo == "hanifabdlh/LaMini-Instruction-Indonesian-Google-Translated":
+                        yield {"instruction": "Tulis fungsi python", "response": "```python\nprint(1)\n```"}
+                        yield {"instruction": "Hitung persentase 10 dari 50", "response": "Hasilnya 20%."}
+                        yield {"instruction": "Apa ibu kota Indonesia?", "response": "Jakarta."}
+                    elif self.repo == "nvidia/OpenMathInstruct-2":
+                        yield {"problem": "1+1?", "generated_solution": "2"}
+                        raise ConnectionError("network drop")
+                    elif self.repo == "HuggingFaceH4/ultrafeedback_binarized":
+                        yield {"prompt": "Halo", "chosen": "Hai!", "rejected": "Tidak"}
+
+            def fake_load(repo, cfg=None, split=None, streaming=False):
+                return _FakeDS(repo)
+
+            # First run populates cache and refuses partial OpenMathInstruct-2 cache.
+            with patch.dict(sys.modules, {"datasets": SimpleNamespace(load_dataset=fake_load)}), \
+                    patch.object(builder, "_release_memory"), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                r1, i1, c1 = builder._load_hf_sft_sources(3000, 3000, 3000, 42, seq_len=64, cache_dir=cache_dir)
+                d1 = builder._load_hf_dpo_sources(1000, 42, cache_dir=cache_dir)
+            self.assertEqual((len(r1), len(i1), len(c1), len(d1)), (2, 1, 1, 1))
+            sft_files = list((cache_dir / "sft").glob("*.jsonl"))
+            dpo_files = list((cache_dir / "dpo").glob("*.jsonl"))
+            self.assertEqual(len(sft_files), 1)
+            self.assertIn("LaMini", sft_files[0].name)
+            self.assertEqual(len(dpo_files), 1)
+            self.assertEqual(list(cache_dir.rglob("*.tmp")), [])
+
+            # Second run must reuse LaMini & DPO from disk without calling load_dataset for them.
+            called = []
+
+            def fail_if_cached(repo, cfg=None, split=None, streaming=False):
+                called.append(repo)
+                raise AssertionError(f"unexpected download: {repo}") if "LaMini" in repo or "ultrafeedback" in repo else ConnectionError("offline")
+
+            with patch.dict(sys.modules, {"datasets": SimpleNamespace(load_dataset=fail_if_cached)}), \
+                    patch.object(builder, "_release_memory"), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                r2, i2, c2 = builder._load_hf_sft_sources(3000, 3000, 3000, 42, seq_len=64, cache_dir=cache_dir)
+                d2 = builder._load_hf_dpo_sources(1000, 42, cache_dir=cache_dir)
+            self.assertEqual((len(r2), len(i2), len(c2), len(d2)), (1, 1, 1, 1))
+            self.assertNotIn("hanifabdlh/LaMini-Instruction-Indonesian-Google-Translated", called)
+            self.assertNotIn("HuggingFaceH4/ultrafeedback_binarized", called)
+
 
 class TrainingTests(unittest.TestCase):
     def test_cpu_resume_parity_and_bad_tokenizer(self):

@@ -1494,149 +1494,268 @@ def _build_local_code_pool(
     return pool
 
 
+def _hf_cache_path(
+    cache_dir: Path,
+    kind: str,
+    repo: str,
+    cfg: Optional[str],
+    split: str,
+    take_n: int,
+    seed: int,
+    max_chars: int = 0,
+) -> Path:
+    slug = re.sub(r"[^A-Za-z0-9._-]+", "__", f"{repo}__{cfg or 'default'}__{split}")
+    mc = f"_mc{max_chars}" if max_chars > 0 else ""
+    return cache_dir / kind / f"{slug}__n{take_n}_s{seed}{mc}.jsonl"
+
+
+def _load_cache_jsonl(cache_path: Path) -> Optional[List[Dict[str, Any]]]:
+    if not cache_path.is_file() or cache_path.stat().st_size == 0:
+        return None
+    rows: List[Dict[str, Any]] = []
+    try:
+        with cache_path.open("r", encoding="utf-8") as f:
+            for line in f:
+                s = line.strip()
+                if not s:
+                    continue
+                obj = json.loads(s)
+                if not isinstance(obj, dict):
+                    raise ValueError("Baris cache bukan JSON object")
+                rows.append(obj)
+    except (OSError, ValueError, json.JSONDecodeError) as exc:
+        print(f"[Warn] cache rusak {cache_path.name}, akan diunduh ulang: {exc}", flush=True)
+        return None
+    return rows if rows else None
+
+
+def _run_with_hf_cache(cache_path: Optional[Path], stream_fn) -> Tuple[bool, int]:
+    """Stream normalized rows into an atomic `.jsonl.tmp` file; promote only on clean completion."""
+    tmp_path: Optional[Path] = None
+    tmp_f = None
+    written = 0
+    completed = False
+    try:
+        if cache_path is not None:
+            cache_path.parent.mkdir(parents=True, exist_ok=True)
+            tmp_path = cache_path.with_name(cache_path.name + ".tmp")
+            tmp_f = tmp_path.open("w", encoding="utf-8", buffering=1 << 20)
+
+        def _write(row: Dict[str, Any]) -> None:
+            nonlocal written
+            if tmp_f is not None:
+                tmp_f.write(json.dumps(row, ensure_ascii=False) + "\n")
+            written += 1
+
+        completed = bool(stream_fn(_write))
+    finally:
+        if tmp_f is not None:
+            tmp_f.close()
+    if tmp_path is not None and cache_path is not None:
+        if completed and written > 0:
+            os.replace(tmp_path, cache_path)
+        else:
+            tmp_path.unlink(missing_ok=True)
+    return completed, written
+
+
 def _load_hf_sft_sources(
     need_reasoning: int,
     need_instruction: int,
     need_code: int,
     seed: int,
     seq_len: int = 0,
+    cache_dir: Optional[Path] = None,
 ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], List[Dict[str, Any]]]:
-    try:
-        from datasets import load_dataset
-    except ImportError:
-        print("[Warn] library 'datasets' belum terpasang; melewati sumber HuggingFace SFT.", flush=True)
-        return [], [], []
-
     reasoning: List[Dict[str, Any]] = []
     instruction: List[Dict[str, Any]] = []
     code: List[Dict[str, Any]] = []
+    buckets = {"reasoning": reasoning, "instruction": instruction, "code": code}
     max_chars = seq_len * 24 if seq_len > 0 else 0
+    load_dataset_fn = None
+    missing_datasets_warned = False
+
+    def _get_loader():
+        nonlocal load_dataset_fn, missing_datasets_warned
+        if load_dataset_fn is None and not missing_datasets_warned:
+            try:
+                from datasets import load_dataset
+                load_dataset_fn = load_dataset
+            except ImportError:
+                missing_datasets_warned = True
+                print("[Warn] library 'datasets' belum terpasang; melewati sumber HuggingFace SFT yang belum di-cache.", flush=True)
+        return load_dataset_fn
 
     def _too_long(*parts: Any) -> bool:
         return max_chars > 0 and sum(len(p) if isinstance(p, str) else len(str(p.get("content") or "")) for p in parts) > max_chars
 
-    def _iter_ds(repo: str, cfg: Optional[str], split: str, take_n: int):
+    def _cached_sft(
+        repo: str,
+        cfg: Optional[str],
+        split: str,
+        take_n: int,
+        parse_fn,
+        *,
+        use_max_chars: bool = False,
+    ) -> None:
         if take_n <= 0:
             return
-        print(f"[HF SFT] Memuat {repo} ({cfg or 'default'}/{split}, target={take_n:,})...", flush=True)
-        ds = None
-        try:
-            ds = load_dataset(repo, cfg, split=split, streaming=True) if cfg else load_dataset(repo, split=split, streaming=True)
-            ds = ds.shuffle(seed=seed, buffer_size=min(256, max(64, take_n)))
-            cnt = 0
-            for ex in ds:
-                yield ex
-                cnt += 1
-                if cnt >= take_n:
-                    break
-            print(f"  [HF SFT] -> {cnt:,} baris dari {repo}", flush=True)
-        except Exception as exc:
-            print(f"[Warn] gagal memuat {repo} ({cfg}/{split}): {type(exc).__name__}: {exc}", flush=True)
-        finally:
-            del ds
-            _release_memory()
+        cache_file = (
+            _hf_cache_path(cache_dir, "sft", repo, cfg, split, take_n, seed, max_chars if use_max_chars else 0)
+            if cache_dir is not None
+            else None
+        )
+        if cache_file is not None:
+            cached = _load_cache_jsonl(cache_file)
+            if cached is not None:
+                for row in cached:
+                    bucket = buckets.get(str(row.get("category") or ""))
+                    if bucket is not None:
+                        bucket.append(row)
+                print(f"  [HF SFT Cache] -> {len(cached):,} baris dari {cache_file.name}", flush=True)
+                return
 
-    for ex in _iter_ds("FreedomIntelligence/alpaca-gpt4-indonesian", None, "train", min(40000, max(0, need_instruction))):
+        ld = _get_loader()
+        if ld is None:
+            return
+        print(f"[HF SFT] Memuat {repo} ({cfg or 'default'}/{split}, target={take_n:,})...", flush=True)
+
+        def _stream(write_row) -> bool:
+            ds = None
+            try:
+                ds = ld(repo, cfg, split=split, streaming=True) if cfg else ld(repo, split=split, streaming=True)
+                ds = ds.shuffle(seed=seed, buffer_size=min(256, max(64, take_n)))
+                cnt = 0
+                for ex in ds:
+                    row = parse_fn(ex)
+                    if row is not None:
+                        buckets[row["category"]].append(row)
+                        write_row(row)
+                    cnt += 1
+                    if cnt >= take_n:
+                        break
+                return True
+            except Exception as exc:
+                print(f"[Warn] gagal memuat {repo} ({cfg}/{split}): {type(exc).__name__}: {exc}", flush=True)
+                return False
+            finally:
+                del ds
+                _release_memory()
+
+        completed, written = _run_with_hf_cache(cache_file, _stream)
+        if completed:
+            saved_note = f" (disimpan ke {cache_file.name})" if (cache_file is not None and written > 0) else ""
+            print(f"  [HF SFT] -> {written:,} baris dari {repo}{saved_note}", flush=True)
+
+    def _p_alpaca_gpt4_id(ex):
         msgs = _norm_messages(ex.get("conversations"), SYSTEM_BPS)
         if msgs:
-            instruction.append({"messages": msgs, "source": "alpaca-gpt4-indonesian", "category": "instruction", "lang": "id", "split": "train"})
-        else:
-            q = str(ex.get("instruction") or "").strip()
-            inp = str(ex.get("input") or "").strip()
-            a = str(ex.get("output") or "").strip()
-            if q and a:
-                prompt = f"{q}\n\nKonteks:\n{inp}" if inp else q
-                instruction.append(_make_sft(prompt, a, "alpaca-gpt4-indonesian", "instruction", lang="id", split="train"))
+            return {"messages": msgs, "source": "alpaca-gpt4-indonesian", "category": "instruction", "lang": "id", "split": "train"}
+        q = str(ex.get("instruction") or "").strip()
+        inp = str(ex.get("input") or "").strip()
+        a = str(ex.get("output") or "").strip()
+        if q and a:
+            prompt = f"{q}\n\nKonteks:\n{inp}" if inp else q
+            return _make_sft(prompt, a, "alpaca-gpt4-indonesian", "instruction", lang="id", split="train")
+        return None
 
-    for ex in _iter_ds("cahya/alpaca-id-cleaned", None, "train", min(35000, max(0, need_instruction))):
+    def _p_cahya_alpaca(ex):
         q = str(ex.get("instruction") or "").strip()
         inp = str(ex.get("input") or "").strip()
         a = str(ex.get("output") or "").strip()
         if q and a:
             prompt = f"{q}\n\nInput:\n{inp}" if inp else q
-            instruction.append(_make_sft(prompt, a, "cahya-alpaca-id", "instruction", lang="id", split="train"))
+            return _make_sft(prompt, a, "cahya-alpaca-id", "instruction", lang="id", split="train")
+        return None
 
-    for ex in _iter_ds("OpenPathAI/alpaca-gpt4-indonesian-cleaned", None, "train", min(25000, max(0, need_instruction))):
+    def _p_openpath_alpaca(ex):
         q = str(ex.get("prompt") or "").strip()
         a = str(ex.get("response") or "").strip()
-        if q and a:
-            instruction.append(_make_sft(q, a, "alpaca-gpt4-id-cleaned", "instruction", lang="id", split="train"))
+        return _make_sft(q, a, "alpaca-gpt4-id-cleaned", "instruction", lang="id", split="train") if (q and a) else None
 
-    lamini_take = min(48000, max(0, need_instruction + need_reasoning // 2))
-    for ex in _iter_ds("hanifabdlh/LaMini-Instruction-Indonesian-Google-Translated", None, "train", lamini_take):
+    def _p_lamini_id(ex):
         q = str(ex.get("instruction") or "").strip()
         ctx = str(ex.get("context") or "").strip()
         a = str(ex.get("response") or "").strip()
         if not q or not a:
-            continue
+            return None
         prompt = f"{q}\n\nKonteks:\n{ctx}" if ctx else q
         q_low, a_low = q.lower(), a.lower()
         if "```" in a or any(kw in q_low for kw in ("python", "sql", "rust", "javascript", "kode program", "koding", "html", "fungsi")):
-            code.append(_make_sft(prompt, a, "lamini-id", "code", lang="id", system_text=SYSTEM_CODE, split="train"))
-        elif any(kw in q_low for kw in ("hitung", "persentase", "persen", "rata-rata", "probabilitas", "persamaan", "aljabar", "berapa banyak", "matematika", "statistika")) and any(ch.isdigit() for ch in a_low):
-            reasoning.append(_make_sft(prompt, a, "lamini-id", "reasoning", lang="id", split="train"))
-        else:
-            instruction.append(_make_sft(prompt, a, "lamini-id", "instruction", lang="id", split="train"))
+            return _make_sft(prompt, a, "lamini-id", "code", lang="id", system_text=SYSTEM_CODE, split="train")
+        if any(kw in q_low for kw in ("hitung", "persentase", "persen", "rata-rata", "probabilitas", "persamaan", "aljabar", "berapa banyak", "matematika", "statistika")) and any(ch.isdigit() for ch in a_low):
+            return _make_sft(prompt, a, "lamini-id", "reasoning", lang="id", split="train")
+        return _make_sft(prompt, a, "lamini-id", "instruction", lang="id", split="train")
 
-    for ex in _iter_ds("allenai/tulu-3-sft-mixture", None, "train", min(10000, max(1, need_instruction // 2)) if need_instruction > 0 else 0):
+    def _p_tulu3(ex):
         msgs = _norm_messages(ex.get("messages"), SYSTEM_BPS)
         if msgs and not _too_long(*msgs):
-            instruction.append({"messages": msgs, "source": "tulu-3-sft", "category": "instruction", "lang": "en", "split": "train"})
+            return {"messages": msgs, "source": "tulu-3-sft", "category": "instruction", "lang": "en", "split": "train"}
+        return None
 
-    for ex in _iter_ds("microsoft/orca-math-word-problems-200k", None, "train", min(18000, max(1, need_reasoning // 2)) if need_reasoning > 0 else 0):
+    def _p_orca_math(ex):
         q = str(ex.get("question") or "").strip()
         a = str(ex.get("answer") or "").strip()
-        if q and a and not _too_long(q, a):
-            reasoning.append(_make_sft(q, a, "orca-math-200k", "reasoning", lang="en", split="train"))
+        return _make_sft(q, a, "orca-math-200k", "reasoning", lang="en", split="train") if (q and a and not _too_long(q, a)) else None
 
-    # Use train_1M (3 shards, ~609 MB) instead of full train (32 shards, ~7.2 GB) to avoid Colab OOM.
-    for ex in _iter_ds("nvidia/OpenMathInstruct-2", None, "train_1M", min(10000, max(1, need_reasoning // 3)) if need_reasoning > 0 else 0):
+    def _p_openmath(ex):
         q = str(ex.get("problem") or "").strip()
         a = str(ex.get("generated_solution") or "").strip()
-        if q and a and not _too_long(q, a):
-            reasoning.append(_make_sft(q, a, "OpenMathInstruct-2", "reasoning", lang="en", split="train"))
+        return _make_sft(q, a, "OpenMathInstruct-2", "reasoning", lang="en", split="train") if (q and a and not _too_long(q, a)) else None
 
-    for ex in _iter_ds("openai/gsm8k", "main", "train", min(7500, max(1, need_reasoning // 4)) if need_reasoning > 0 else 0):
+    def _p_gsm8k(ex):
         q = str(ex.get("question") or "").strip()
         a = str(ex.get("answer") or "").strip()
-        if q and a:
-            reasoning.append(_make_sft(q, a, "gsm8k", "reasoning", lang="en", split="train"))
+        return _make_sft(q, a, "gsm8k", "reasoning", lang="en", split="train") if (q and a) else None
 
-    for ex in _iter_ds("flytech/python-codes-25k", None, "train", min(15000, max(1, need_code // 2)) if need_code > 0 else 0):
+    def _p_flytech(ex):
         q = str(ex.get("instruction") or "").strip()
         inp = str(ex.get("input") or "").strip()
         a = str(ex.get("output") or "").strip()
         if q and a:
-            prompt = f"{q}\n{inp}".strip() if inp else q
-            code.append(_make_sft(prompt, a, "python-codes-25k", "code", lang="en", system_text=SYSTEM_CODE, split="train"))
+            return _make_sft(f"{q}\n{inp}".strip() if inp else q, a, "python-codes-25k", "code", lang="en", system_text=SYSTEM_CODE, split="train")
+        return None
 
-    for ex in _iter_ds("iamtarun/python_code_instructions_18k_alpaca", None, "train", min(12000, max(1, need_code // 3)) if need_code > 0 else 0):
+    def _p_iamtarun(ex):
         q = str(ex.get("instruction") or "").strip()
         inp = str(ex.get("input") or "").strip()
         a = str(ex.get("output") or "").strip()
         if q and a:
-            prompt = f"{q}\n\n{inp}" if inp else q
-            code.append(_make_sft(prompt, a, "python-code-18k", "code", lang="en", system_text=SYSTEM_CODE, split="train"))
+            return _make_sft(f"{q}\n\n{inp}" if inp else q, a, "python-code-18k", "code", lang="en", system_text=SYSTEM_CODE, split="train")
+        return None
 
-    for ex in _iter_ds("gretelai/synthetic_text_to_sql", None, "train", min(12000, max(1, need_code // 3)) if need_code > 0 else 0):
+    def _p_text_to_sql(ex):
         q = str(ex.get("sql_prompt") or "").strip()
         ctx = str(ex.get("sql_context") or "").strip()
         sql = str(ex.get("sql") or "").strip()
         if q and sql:
-            prompt = f"{q}\n\nSchema:\n{ctx}" if ctx else q
-            code.append(_make_sft(prompt, f"```sql\n{sql}\n```", "synthetic-text-to-sql", "code", lang="en", system_text=SYSTEM_CODE, split="train"))
+            return _make_sft(f"{q}\n\nSchema:\n{ctx}" if ctx else q, f"```sql\n{sql}\n```", "synthetic-text-to-sql", "code", lang="en", system_text=SYSTEM_CODE, split="train")
+        return None
 
-    for ex in _iter_ds("m-a-p/CodeFeedback-Filtered-Instruction", None, "train", min(12000, max(1, need_code // 3)) if need_code > 0 else 0):
+    def _p_codefeedback(ex):
         q = str(ex.get("query") or "").strip()
         a = str(ex.get("answer") or "").strip()
-        if q and a and not _too_long(q, a):
-            code.append(_make_sft(q, a, "CodeFeedback-Filtered", "code", lang="en", system_text=SYSTEM_CODE, split="train"))
+        return _make_sft(q, a, "CodeFeedback-Filtered", "code", lang="en", system_text=SYSTEM_CODE, split="train") if (q and a and not _too_long(q, a)) else None
 
-    for ex in _iter_ds("ise-uiuc/Magicoder-Evol-Instruct-110K", None, "train", min(12000, max(1, need_code // 3)) if need_code > 0 else 0):
+    def _p_magicoder(ex):
         q = str(ex.get("instruction") or "").strip()
         a = str(ex.get("response") or "").strip()
-        if q and a and not _too_long(q, a):
-            code.append(_make_sft(q, a, "Magicoder-Evol-110K", "code", lang="en", system_text=SYSTEM_CODE, split="train"))
+        return _make_sft(q, a, "Magicoder-Evol-110K", "code", lang="en", system_text=SYSTEM_CODE, split="train") if (q and a and not _too_long(q, a)) else None
+
+    _cached_sft("FreedomIntelligence/alpaca-gpt4-indonesian", None, "train", min(40000, max(0, need_instruction)), _p_alpaca_gpt4_id)
+    _cached_sft("cahya/alpaca-id-cleaned", None, "train", min(35000, max(0, need_instruction)), _p_cahya_alpaca)
+    _cached_sft("OpenPathAI/alpaca-gpt4-indonesian-cleaned", None, "train", min(25000, max(0, need_instruction)), _p_openpath_alpaca)
+    _cached_sft("hanifabdlh/LaMini-Instruction-Indonesian-Google-Translated", None, "train", min(48000, max(0, need_instruction + need_reasoning // 2)), _p_lamini_id)
+    _cached_sft("allenai/tulu-3-sft-mixture", None, "train", min(10000, max(1, need_instruction // 2)) if need_instruction > 0 else 0, _p_tulu3, use_max_chars=True)
+    _cached_sft("microsoft/orca-math-word-problems-200k", None, "train", min(18000, max(1, need_reasoning // 2)) if need_reasoning > 0 else 0, _p_orca_math, use_max_chars=True)
+    # Use train_1M (3 shards, ~609 MB) instead of full train (32 shards, ~7.2 GB) to avoid Colab OOM.
+    _cached_sft("nvidia/OpenMathInstruct-2", None, "train_1M", min(10000, max(1, need_reasoning // 3)) if need_reasoning > 0 else 0, _p_openmath, use_max_chars=True)
+    _cached_sft("openai/gsm8k", "main", "train", min(7500, max(1, need_reasoning // 4)) if need_reasoning > 0 else 0, _p_gsm8k)
+    _cached_sft("flytech/python-codes-25k", None, "train", min(15000, max(1, need_code // 2)) if need_code > 0 else 0, _p_flytech)
+    _cached_sft("iamtarun/python_code_instructions_18k_alpaca", None, "train", min(12000, max(1, need_code // 3)) if need_code > 0 else 0, _p_iamtarun)
+    _cached_sft("gretelai/synthetic_text_to_sql", None, "train", min(12000, max(1, need_code // 3)) if need_code > 0 else 0, _p_text_to_sql)
+    _cached_sft("m-a-p/CodeFeedback-Filtered-Instruction", None, "train", min(12000, max(1, need_code // 3)) if need_code > 0 else 0, _p_codefeedback, use_max_chars=True)
+    _cached_sft("ise-uiuc/Magicoder-Evol-Instruct-110K", None, "train", min(12000, max(1, need_code // 3)) if need_code > 0 else 0, _p_magicoder, use_max_chars=True)
 
     return reasoning, instruction, code
 
@@ -1958,12 +2077,25 @@ def _build_local_dpo_non_bps_pool(seed: int = 42) -> List[Dict[str, Any]]:
     return pairs
 
 
-def _load_hf_dpo_sources(need_n: int, seed: int) -> List[Dict[str, Any]]:
-    try:
-        from datasets import load_dataset
-    except ImportError:
-        return []
+def _load_hf_dpo_sources(
+    need_n: int,
+    seed: int,
+    cache_dir: Optional[Path] = None,
+) -> List[Dict[str, Any]]:
     pairs: List[Dict[str, Any]] = []
+    load_dataset_fn = None
+    missing_datasets_warned = False
+
+    def _get_loader():
+        nonlocal load_dataset_fn, missing_datasets_warned
+        if load_dataset_fn is None and not missing_datasets_warned:
+            try:
+                from datasets import load_dataset
+                load_dataset_fn = load_dataset
+            except ImportError:
+                missing_datasets_warned = True
+                print("[Warn] library 'datasets' belum terpasang; melewati sumber HuggingFace DPO yang belum di-cache.", flush=True)
+        return load_dataset_fn
 
     def _extract_choice_text(val: Any) -> str:
         if isinstance(val, str):
@@ -1980,61 +2112,82 @@ def _load_hf_dpo_sources(need_n: int, seed: int) -> List[Dict[str, Any]]:
         ("HuggingFaceH4/ultrafeedback_binarized", "train_prefs", max(500, need_n // 2)),
         ("argilla/distilabel-capybara-dpo-7k-binarized", "train", max(500, need_n // 2)),
     ]:
-        ds = None
-        try:
-            ds = load_dataset(repo, split=split, streaming=True).shuffle(seed=seed, buffer_size=500)
-            cnt = 0
-            for ex in ds:
-                prompt_msgs: Optional[List[Dict[str, str]]] = None
-                if isinstance(ex.get("chosen"), list) and len(ex["chosen"]) >= 2:
-                    hist: List[Dict[str, str]] = []
-                    has_sys = False
-                    for m in ex["chosen"][:-1]:
-                        if not isinstance(m, dict):
-                            continue
-                        role = str(m.get("role") or m.get("from") or "").strip().lower()
-                        content = str(m.get("content") or m.get("value") or "").strip()
-                        if not content:
-                            continue
-                        if role in ("human", "user"):
-                            role = "user"
-                        elif role in ("gpt", "assistant", "bot"):
-                            role = "assistant"
-                        elif role == "system":
-                            has_sys = True
-                        else:
-                            continue
-                        hist.append({"role": role, "content": content})
-                    if any(m["role"] == "user" for m in hist):
-                        if not has_sys:
-                            hist.insert(0, {"role": "system", "content": SYSTEM_BPS})
-                        prompt_msgs = hist
-                if prompt_msgs is None:
-                    prompt = str(ex.get("prompt") or "").strip()
-                    if prompt:
-                        prompt_msgs = [{"role": "system", "content": SYSTEM_BPS}, {"role": "user", "content": prompt}]
-                chosen = _extract_choice_text(ex.get("chosen"))
-                rejected = _extract_choice_text(ex.get("rejected"))
-                if not prompt_msgs or not chosen or not rejected or chosen == rejected:
-                    continue
-                pairs.append(
-                    {
+        cache_file = _hf_cache_path(cache_dir, "dpo", repo, None, split, take_n, seed) if cache_dir is not None else None
+        if cache_file is not None:
+            cached = _load_cache_jsonl(cache_file)
+            if cached is not None:
+                pairs.extend(cached)
+                print(f"  [HF DPO Cache] -> {len(cached):,} baris dari {cache_file.name}", flush=True)
+                continue
+
+        ld = _get_loader()
+        if ld is None:
+            continue
+        print(f"[HF DPO] Memuat {repo} ({split}, target={take_n:,})...", flush=True)
+
+        def _stream_dpo(write_row, _repo=repo, _split=split, _take_n=take_n) -> bool:
+            ds = None
+            try:
+                ds = ld(_repo, split=_split, streaming=True).shuffle(seed=seed, buffer_size=500)
+                cnt = 0
+                for ex in ds:
+                    prompt_msgs: Optional[List[Dict[str, str]]] = None
+                    if isinstance(ex.get("chosen"), list) and len(ex["chosen"]) >= 2:
+                        hist: List[Dict[str, str]] = []
+                        has_sys = False
+                        for m in ex["chosen"][:-1]:
+                            if not isinstance(m, dict):
+                                continue
+                            role = str(m.get("role") or m.get("from") or "").strip().lower()
+                            content = str(m.get("content") or m.get("value") or "").strip()
+                            if not content:
+                                continue
+                            if role in ("human", "user"):
+                                role = "user"
+                            elif role in ("gpt", "assistant", "bot"):
+                                role = "assistant"
+                            elif role == "system":
+                                has_sys = True
+                            else:
+                                continue
+                            hist.append({"role": role, "content": content})
+                        if any(m["role"] == "user" for m in hist):
+                            if not has_sys:
+                                hist.insert(0, {"role": "system", "content": SYSTEM_BPS})
+                            prompt_msgs = hist
+                    if prompt_msgs is None:
+                        prompt = str(ex.get("prompt") or "").strip()
+                        if prompt:
+                            prompt_msgs = [{"role": "system", "content": SYSTEM_BPS}, {"role": "user", "content": prompt}]
+                    chosen = _extract_choice_text(ex.get("chosen"))
+                    rejected = _extract_choice_text(ex.get("rejected"))
+                    if not prompt_msgs or not chosen or not rejected or chosen == rejected:
+                        continue
+                    row = {
                         "prompt_messages": prompt_msgs,
                         "chosen": chosen,
                         "rejected": rejected,
-                        "source": repo.split("/")[-1],
+                        "source": _repo.split("/")[-1],
                         "category": "general_dpo",
                         "split": "train",
                     }
-                )
-                cnt += 1
-                if cnt >= take_n:
-                    break
-        except Exception as exc:
-            print(f"[Warn] gagal memuat DPO {repo}: {exc}", flush=True)
-        finally:
-            del ds
-            _release_memory()
+                    pairs.append(row)
+                    write_row(row)
+                    cnt += 1
+                    if cnt >= _take_n:
+                        break
+                return True
+            except Exception as exc:
+                print(f"[Warn] gagal memuat DPO {_repo}: {exc}", flush=True)
+                return False
+            finally:
+                del ds
+                _release_memory()
+
+        completed, written = _run_with_hf_cache(cache_file, _stream_dpo)
+        if completed:
+            saved_note = f" (disimpan ke {cache_file.name})" if (cache_file is not None and written > 0) else ""
+            print(f"  [HF DPO] -> {written:,} baris dari {repo}{saved_note}", flush=True)
     return pairs
 
 
@@ -2610,11 +2763,19 @@ def build_mixes(args: argparse.Namespace) -> Dict[str, Any]:
     q_instr = int(round(args.target_sft * 0.20))
     q_code = max(0, args.target_sft - q_bps - q_reason - q_instr)
 
+    hf_cache_dir: Optional[Path] = None
+    if not args.no_hf and not getattr(args, "no_hf_cache", False):
+        raw_cache = str(getattr(args, "hf_cache_dir", "") or "").strip()
+        hf_cache_dir = Path(raw_cache) if raw_cache else Path(args.out_sft).parent / "hf_cache"
+        print(f"[HF Cache] Menyimpan/memakai cache dataset HF di: {hf_cache_dir}", flush=True)
+
     hf_reason: List[Dict[str, Any]] = []
     hf_instr: List[Dict[str, Any]] = []
     hf_code: List[Dict[str, Any]] = []
     if not args.no_hf:
-        hf_reason, hf_instr, hf_code = _load_hf_sft_sources(q_reason, q_instr, q_code, args.seed, seq_len=args.seq_len)
+        hf_reason, hf_instr, hf_code = _load_hf_sft_sources(
+            q_reason, q_instr, q_code, args.seed, seq_len=args.seq_len, cache_dir=hf_cache_dir
+        )
 
     # Deduplicate across ALL train categories together and resolve conflicting answers on identical prompts.
     all_train_candidates_raw = (
@@ -2821,7 +2982,7 @@ def build_mixes(args: argparse.Namespace) -> Dict[str, Any]:
 
     q_dpo_bps = args.target_dpo // 2
     q_dpo_gen = args.target_dpo - q_dpo_bps
-    hf_dpo = [] if args.no_hf else _load_hf_dpo_sources(q_dpo_gen, args.seed)
+    hf_dpo = [] if args.no_hf else _load_hf_dpo_sources(q_dpo_gen, args.seed, cache_dir=hf_cache_dir)
     dpo_bps_train, dpo_tr_conf = _dedup_dpo(dpo_bps_train_raw)
     gen_dpo_dedup, dpo_hf_conf = _dedup_dpo(local_dpo_train + enr_dpo_tr + hf_dpo)
     dpo_bps_train, late_tr = _check_and_filter_dpo_seq_len(dpo_bps_train, args.seq_len, tokenizer=tok)
@@ -2940,6 +3101,7 @@ def build_mixes(args: argparse.Namespace) -> Dict[str, Any]:
         "out_sft_val": str(out_sft_val) if out_sft_val else None,
         "out_dpo": str(out_dpo),
         "out_dpo_val": str(out_dpo_val) if out_dpo_val else None,
+        "hf_cache_dir": str(hf_cache_dir) if hf_cache_dir is not None else None,
     }
     print(json.dumps(summary, ensure_ascii=False, indent=2), flush=True)
     return summary
@@ -2969,6 +3131,8 @@ def main() -> None:
     parser.add_argument("--seq-len", type=int, default=512, help="Sequence length budget for complete SFT dialogs and distinct DPO pairs")
     parser.add_argument("--tokenizer", default="", help="BPE JSON for exact SFT and DPO length checks")
     parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--hf-cache-dir", default="", help="Folder cache JSONL dataset HuggingFace (default: <folder --out-sft>/hf_cache)")
+    parser.add_argument("--no-hf-cache", action="store_true", help="Nonaktifkan cache JSONL dataset HuggingFace")
     parser.add_argument("--no-hf", action="store_true", help="Offline mode: skip HuggingFace datasets")
     args = parser.parse_args()
     build_mixes(args)
