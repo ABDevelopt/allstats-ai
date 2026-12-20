@@ -16,7 +16,9 @@ Target DPO composition:
 from __future__ import annotations
 
 import argparse
+import ctypes
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
+import gc
 import hashlib
 import json
 import os
@@ -42,6 +44,20 @@ SYSTEM_CODE = (
 )
 
 EN_RATIO_CAP = 0.30
+
+
+def _release_memory() -> None:
+    gc.collect()
+    try:
+        import pyarrow as pa
+        pa.default_memory_pool().release_unused()
+    except Exception:
+        pass
+    if sys.platform.startswith("linux"):
+        try:
+            ctypes.CDLL("libc.so.6").malloc_trim(0)
+        except OSError:
+            pass
 
 _SENT_SPLIT_RE = re.compile(
     r"(?<!\bNo)(?<!\bRp)(?<!\bdkk)(?<!\bdll)(?<!\bdsb)(?<!\byth)(?<!\bSdr)(?<!\bProf)(?<!\bDr)"
@@ -1483,6 +1499,7 @@ def _load_hf_sft_sources(
     need_instruction: int,
     need_code: int,
     seed: int,
+    seq_len: int = 0,
 ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], List[Dict[str, Any]]]:
     try:
         from datasets import load_dataset
@@ -1493,14 +1510,19 @@ def _load_hf_sft_sources(
     reasoning: List[Dict[str, Any]] = []
     instruction: List[Dict[str, Any]] = []
     code: List[Dict[str, Any]] = []
+    max_chars = seq_len * 24 if seq_len > 0 else 0
+
+    def _too_long(*parts: Any) -> bool:
+        return max_chars > 0 and sum(len(p) if isinstance(p, str) else len(str(p.get("content") or "")) for p in parts) > max_chars
 
     def _iter_ds(repo: str, cfg: Optional[str], split: str, take_n: int):
         if take_n <= 0:
             return
         print(f"[HF SFT] Memuat {repo} ({cfg or 'default'}/{split}, target={take_n:,})...", flush=True)
+        ds = None
         try:
             ds = load_dataset(repo, cfg, split=split, streaming=True) if cfg else load_dataset(repo, split=split, streaming=True)
-            ds = ds.shuffle(seed=seed, buffer_size=min(1000, max(64, take_n * 2)))
+            ds = ds.shuffle(seed=seed, buffer_size=min(256, max(64, take_n)))
             cnt = 0
             for ex in ds:
                 yield ex
@@ -1510,6 +1532,9 @@ def _load_hf_sft_sources(
             print(f"  [HF SFT] -> {cnt:,} baris dari {repo}", flush=True)
         except Exception as exc:
             print(f"[Warn] gagal memuat {repo} ({cfg}/{split}): {type(exc).__name__}: {exc}", flush=True)
+        finally:
+            del ds
+            _release_memory()
 
     for ex in _iter_ds("FreedomIntelligence/alpaca-gpt4-indonesian", None, "train", min(40000, max(0, need_instruction))):
         msgs = _norm_messages(ex.get("conversations"), SYSTEM_BPS)
@@ -1553,21 +1578,22 @@ def _load_hf_sft_sources(
         else:
             instruction.append(_make_sft(prompt, a, "lamini-id", "instruction", lang="id", split="train"))
 
-    for ex in _iter_ds("allenai/tulu-3-sft-mixture", None, "train", min(15000, max(1, need_instruction // 2)) if need_instruction > 0 else 0):
+    for ex in _iter_ds("allenai/tulu-3-sft-mixture", None, "train", min(10000, max(1, need_instruction // 2)) if need_instruction > 0 else 0):
         msgs = _norm_messages(ex.get("messages"), SYSTEM_BPS)
-        if msgs:
+        if msgs and not _too_long(*msgs):
             instruction.append({"messages": msgs, "source": "tulu-3-sft", "category": "instruction", "lang": "en", "split": "train"})
 
     for ex in _iter_ds("microsoft/orca-math-word-problems-200k", None, "train", min(18000, max(1, need_reasoning // 2)) if need_reasoning > 0 else 0):
         q = str(ex.get("question") or "").strip()
         a = str(ex.get("answer") or "").strip()
-        if q and a:
+        if q and a and not _too_long(q, a):
             reasoning.append(_make_sft(q, a, "orca-math-200k", "reasoning", lang="en", split="train"))
 
-    for ex in _iter_ds("nvidia/OpenMathInstruct-2", None, "train", min(10000, max(1, need_reasoning // 3)) if need_reasoning > 0 else 0):
+    # Use train_1M (3 shards, ~609 MB) instead of full train (32 shards, ~7.2 GB) to avoid Colab OOM.
+    for ex in _iter_ds("nvidia/OpenMathInstruct-2", None, "train_1M", min(10000, max(1, need_reasoning // 3)) if need_reasoning > 0 else 0):
         q = str(ex.get("problem") or "").strip()
         a = str(ex.get("generated_solution") or "").strip()
-        if q and a:
+        if q and a and not _too_long(q, a):
             reasoning.append(_make_sft(q, a, "OpenMathInstruct-2", "reasoning", lang="en", split="train"))
 
     for ex in _iter_ds("openai/gsm8k", "main", "train", min(7500, max(1, need_reasoning // 4)) if need_reasoning > 0 else 0):
@@ -1603,13 +1629,13 @@ def _load_hf_sft_sources(
     for ex in _iter_ds("m-a-p/CodeFeedback-Filtered-Instruction", None, "train", min(12000, max(1, need_code // 3)) if need_code > 0 else 0):
         q = str(ex.get("query") or "").strip()
         a = str(ex.get("answer") or "").strip()
-        if q and a:
+        if q and a and not _too_long(q, a):
             code.append(_make_sft(q, a, "CodeFeedback-Filtered", "code", lang="en", system_text=SYSTEM_CODE, split="train"))
 
     for ex in _iter_ds("ise-uiuc/Magicoder-Evol-Instruct-110K", None, "train", min(12000, max(1, need_code // 3)) if need_code > 0 else 0):
         q = str(ex.get("instruction") or "").strip()
         a = str(ex.get("response") or "").strip()
-        if q and a:
+        if q and a and not _too_long(q, a):
             code.append(_make_sft(q, a, "Magicoder-Evol-110K", "code", lang="en", system_text=SYSTEM_CODE, split="train"))
 
     return reasoning, instruction, code
@@ -1954,8 +1980,9 @@ def _load_hf_dpo_sources(need_n: int, seed: int) -> List[Dict[str, Any]]:
         ("HuggingFaceH4/ultrafeedback_binarized", "train_prefs", max(500, need_n // 2)),
         ("argilla/distilabel-capybara-dpo-7k-binarized", "train", max(500, need_n // 2)),
     ]:
+        ds = None
         try:
-            ds = load_dataset(repo, split=split, streaming=True).shuffle(seed=seed, buffer_size=2000)
+            ds = load_dataset(repo, split=split, streaming=True).shuffle(seed=seed, buffer_size=500)
             cnt = 0
             for ex in ds:
                 prompt_msgs: Optional[List[Dict[str, str]]] = None
@@ -2005,6 +2032,9 @@ def _load_hf_dpo_sources(need_n: int, seed: int) -> List[Dict[str, Any]]:
                     break
         except Exception as exc:
             print(f"[Warn] gagal memuat DPO {repo}: {exc}", flush=True)
+        finally:
+            del ds
+            _release_memory()
     return pairs
 
 
@@ -2564,6 +2594,7 @@ def build_mixes(args: argparse.Namespace) -> Dict[str, Any]:
     local_instr_val = [r for r in local_instr_all if r.get("split") == "validation"]
     local_code = [r for r in local_code_all if r.get("split") != "validation"]
     local_code_val = [r for r in local_code_all if r.get("split") == "validation"]
+    del local_reason_all, local_instr_all, local_code_all
 
     enr_sft_tr, enr_sft_va, enr_dpo_tr, enr_dpo_va, enr_blocked = _build_enriched_domain_pools(
         raw_paper_facts,
@@ -2583,7 +2614,7 @@ def build_mixes(args: argparse.Namespace) -> Dict[str, Any]:
     hf_instr: List[Dict[str, Any]] = []
     hf_code: List[Dict[str, Any]] = []
     if not args.no_hf:
-        hf_reason, hf_instr, hf_code = _load_hf_sft_sources(q_reason, q_instr, q_code, args.seed)
+        hf_reason, hf_instr, hf_code = _load_hf_sft_sources(q_reason, q_instr, q_code, args.seed, seq_len=args.seq_len)
 
     # Deduplicate across ALL train categories together and resolve conflicting answers on identical prompts.
     all_train_candidates_raw = (
@@ -2593,6 +2624,7 @@ def build_mixes(args: argparse.Namespace) -> Dict[str, Any]:
         + local_code + hf_code
         + local_instr + hf_instr
     )
+    del bps_sft_raw, enr_sft_tr, local_reason, hf_reason, local_code, hf_code, local_instr, hf_instr
     all_train_candidates: List[Dict[str, Any]] = []
     for r in all_train_candidates_raw:
         fk = str(r.get("family_id") or "").strip()
@@ -2601,7 +2633,10 @@ def build_mixes(args: argparse.Namespace) -> Dict[str, Any]:
             cross_split_blocked += 1
             continue
         all_train_candidates.append(r)
+    del all_train_candidates_raw
     all_train_deduped, sft_dups_removed, sft_conflicts_resolved = _dedup_and_resolve_sft(all_train_candidates)
+    del all_train_candidates
+    _release_memory()
 
     dropped_length = {"train": 0, "validation": 0}
 
@@ -2760,6 +2795,23 @@ def build_mixes(args: argparse.Namespace) -> Dict[str, Any]:
 
     rng.shuffle(enforced_sft)
 
+    def _stats(rows: List[Dict[str, Any]]) -> Tuple[Dict[str, int], Dict[str, int], Dict[str, int]]:
+        by_cat: Dict[str, int] = {}
+        by_src: Dict[str, int] = {}
+        by_lang: Dict[str, int] = {}
+        for r in rows:
+            c = str(r.get("category") or "other")
+            s = str(r.get("source") or "unknown")
+            l = str(r.get("lang") or "id")
+            by_cat[c] = by_cat.get(c, 0) + 1
+            by_src[s] = by_src.get(s, 0) + 1
+            by_lang[l] = by_lang.get(l, 0) + 1
+        return by_cat, by_src, by_lang
+
+    sft_candidate_count = len(all_train_deduped)
+    tr_uniq_cat, tr_uniq_src, tr_uniq_lang = _stats(all_train_deduped)
+    del all_train_deduped, bps_sft, reason_pool, instr_pool, code_pool, used_sigs, cat_state, sel_bps, sel_reason, sel_instr, sel_code
+    _release_memory()
 
     # DPO train & independent multi-domain DPO validation.
     dpo_bps_train_raw = _build_bps_dpo_pool(facts_train_rows, bps_train_rows, rng, include_static=True, split_tag="train")
@@ -2826,21 +2878,7 @@ def build_mixes(args: argparse.Namespace) -> Dict[str, Any]:
         if path:
             _write_jsonl_atomic(path, rows)
 
-    def _stats(rows: List[Dict[str, Any]]) -> Tuple[Dict[str, int], Dict[str, int], Dict[str, int]]:
-        by_cat: Dict[str, int] = {}
-        by_src: Dict[str, int] = {}
-        by_lang: Dict[str, int] = {}
-        for r in rows:
-            c = str(r.get("category") or "other")
-            s = str(r.get("source") or "unknown")
-            l = str(r.get("lang") or "id")
-            by_cat[c] = by_cat.get(c, 0) + 1
-            by_src[s] = by_src.get(s, 0) + 1
-            by_lang[l] = by_lang.get(l, 0) + 1
-        return by_cat, by_src, by_lang
-
     tr_cat, tr_src, tr_lang = _stats(enforced_sft)
-    tr_uniq_cat, tr_uniq_src, tr_uniq_lang = _stats(all_train_deduped)
     val_cat, val_src, val_lang = _stats(val_sft_unique)
     _, dpo_tr_src, _ = _stats(dpo_final)
     _, dpo_val_src, _ = _stats(dpo_val_unique)
@@ -2873,7 +2911,7 @@ def build_mixes(args: argparse.Namespace) -> Dict[str, Any]:
         "sft_written_unique": len(sft_written),
         "dpo_written_unique": len(dpo_written),
         "sft_count": len(enforced_sft),
-        "sft_candidate_count": len(all_train_deduped),
+        "sft_candidate_count": sft_candidate_count,
         "sft_unique_count": len(sft_written),
         "sft_target_quotas": {"bps": q_bps, "reasoning": q_reason, "instruction": q_instr, "code": q_code},
         "sft_by_category": tr_cat,

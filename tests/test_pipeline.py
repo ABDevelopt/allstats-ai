@@ -255,6 +255,44 @@ class NotebookTests(unittest.TestCase):
                 with self.assertRaises(FileNotFoundError):
                     exec(stage, env)
 
+    def test_hf_streaming_memory_limits(self):
+        import contextlib
+        import io
+        import build_sft_dpo_mix as builder
+
+        seen = []
+
+        class _FakeDS:
+            def __init__(self, repo):
+                self.repo = repo
+
+            def shuffle(self, seed, buffer_size):
+                seen.append((self.repo, "shuffle", buffer_size))
+                return self
+
+            def __iter__(self):
+                if self.repo == "nvidia/OpenMathInstruct-2":
+                    yield {"problem": "2+2?", "generated_solution": "4"}
+                    yield {"problem": "big", "generated_solution": "x" * 2000}
+
+        def fake_load(repo, cfg=None, split=None, streaming=False):
+            seen.append((repo, split, streaming))
+            return _FakeDS(repo)
+
+        with patch.dict(sys.modules, {"datasets": SimpleNamespace(load_dataset=fake_load)}), \
+                patch.object(builder, "_release_memory") as rel, \
+                contextlib.redirect_stdout(io.StringIO()):
+            reason, instr, code = builder._load_hf_sft_sources(3000, 3000, 3000, 42, seq_len=32)
+            dpo = builder._load_hf_dpo_sources(2000, 42)
+        self.assertIn(("nvidia/OpenMathInstruct-2", "train_1M", True), seen)
+        self.assertEqual(len(reason), 1)
+        self.assertEqual(dpo, [])
+        sft_bufs = [b for r, kind, b in seen if kind == "shuffle" and r != "HuggingFaceH4/ultrafeedback_binarized" and r != "argilla/distilabel-capybara-dpo-7k-binarized"]
+        self.assertTrue(all(b <= 256 for b in sft_bufs))
+        dpo_bufs = [b for r, kind, b in seen if kind == "shuffle" and r in ("HuggingFaceH4/ultrafeedback_binarized", "argilla/distilabel-capybara-dpo-7k-binarized")]
+        self.assertEqual(dpo_bufs, [500, 500])
+        self.assertGreaterEqual(rel.call_count, 10)
+
 
 class TrainingTests(unittest.TestCase):
     def test_cpu_resume_parity_and_bad_tokenizer(self):
